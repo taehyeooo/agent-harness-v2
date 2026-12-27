@@ -11,10 +11,14 @@ AREAS = ("correctness", "tests", "security", "rules")
 RESULTS = ("pass", "fail", "skip")
 
 
-def instructions(task, run):
+EXAMPLE = {"result": "pass, fail, skip 중 하나", "evidence": "실행한 것과 나온 결과",
+           "intent": "이 작업이 하려는 일 두세 문장", "architecture": "구조가 어떻게 바뀌는지"}
+
+
+def instructions(task, run, settled):
     example = {"schema": SCHEMA, "task": task["id"], "run": run["id"], "head": run["head"],
-               "intent": "이 작업이 하려는 일 두세 문장", "architecture": "구조가 어떻게 바뀌는지",
-               "checks": [{"id": i["id"], "result": "pass", "evidence": "실행한 것과 결과"}
+               "intent": EXAMPLE["intent"], "architecture": EXAMPLE["architecture"],
+               "checks": [{"id": i["id"], "result": EXAMPLE["result"], "evidence": EXAMPLE["evidence"]}
                           for i in task["measures"] + task["scenarios"]],
                "findings": []}
     target = f"커밋 `{run['head']}`" if run["head"] else "`.harness/report.md`에 있는 보고서"
@@ -22,7 +26,7 @@ def instructions(task, run):
                       constraints=brief.bullets(task["constraints"]),
                       paths=", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음",
                       measures=brief.measures(task), scenarios=brief.scenarios(task),
-                      references=brief.bullets(task["references"]),
+                      context=brief.context(settled, False), references=brief.bullets(task["references"]),
                       example=json.dumps(example, ensure_ascii=False, indent=2), common=brief.template(brief.COMMON))
 
 
@@ -42,13 +46,16 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
         info = github.pull_request(project["repo"], task["pr"])
         tasks.check_pr(project, task, info)
         head = info["headRefOid"]
+        if head == task["rejected"]:
+            raise Refused("검증에서 떨어진 커밋 그대로입니다. 고친 커밋이 필요합니다.")
     with tasks.edit(store, slug, tid, "검증 시작") as task:
         if task["status"] != "verifying" or tasks.last_run(task, "verify") != old:
             raise Refused("그사이 작업 상태가 바뀌었습니다. 다시 확인하세요.")
         if old and old["state"] in tasks.LIVE:
             tasks.last_run(task, "verify")["state"] = "replaced"
-        task["head"] = head
+        task.update(head=head, verdict=None)
         run = tasks.new_run(task, "verify", runner, agent or config.verify_agent(), head)
+        run["report_file"] = task["report_file"]
         tasks.log(task, f"검증 시작 {run['id']}")
 
     def folder():
@@ -62,12 +69,12 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     extra = {}
     if task["report_file"]:
         extra["report.md"] = store.read(f"projects/{slug}/{task['report_file']}")["text"]
-    tasks.launch(store, slug, task, run, runner, instructions(task, run), folder, extra)
+    tasks.launch(store, slug, task, run, runner, instructions(task, run, decisions.settled(store, slug, tid)), folder, extra)
     return run["id"]
 
 
 def _text(value):
-    return isinstance(value, str) and value.strip()
+    return isinstance(value, str) and value.strip() not in ("", *EXAMPLE.values())
 
 
 def check(data, task, run):
@@ -88,7 +95,7 @@ def check(data, task, run):
     if not isinstance(data.get("findings"), list):
         raise HarnessError("findings는 목록이어야 합니다.")
     for n, f in enumerate(data["findings"], 1):
-        if (not isinstance(f, dict) or f.get("severity") not in SEVERITIES or f.get("area") not in AREAS
+        if (not isinstance(f, dict) or f.get("severity") not in list(SEVERITIES) or f.get("area") not in AREAS
                 or not all(_text(f.get(k)) for k in ("location", "summary", "scenario"))):
             raise HarnessError(f"findings {n}번째 항목의 형식이 잘못됐습니다.")
     return data
@@ -99,14 +106,15 @@ def grade_of(review):
     return worst(failed, *(SEVERITIES[f["severity"]] for f in review["findings"]))
 
 
-def read_review(slug, task, run, runner):
+def read_review(slug, task, run, runner, gone):
     tasks.check_machine(run)
     w = config.workers().get(tasks.key(slug, task["id"], run))
     if not w or not Path(w["path"]).is_dir():
         raise Refused("검증 워커의 작업 폴더를 찾지 못했습니다. harness verify start --replace로 다시 시작하세요.")
-    if runner.status(w["handle"]) == "working":
-        raise Refused("검증 워커가 아직 일하고 있습니다.")
-    file = Path(w["path"]) / ".harness" / "review.json"
+    if run["report_file"] != task["report_file"]:
+        raise Refused("그사이 보고서가 바뀌었습니다. harness verify start --replace로 다시 시작하세요.")
+    tasks.require_finished(slug, task["id"], run, runner, gone)
+    file = tasks.local_folder(w["path"]) / "review.json"
     if file.is_symlink() or not (data := read_json(file)):
         raise Refused("검증 결과가 없습니다. 워커가 .harness/review.json에 써야 합니다.")
     if run_git(w["path"], "status", "--porcelain", "-uno").stdout.strip() or (
@@ -115,12 +123,12 @@ def read_review(slug, task, run, runner):
     return check(data, task, run)
 
 
-def record(store, slug, tid, runner):
+def record(store, slug, tid, runner, gone=False):
     project, task = projects.get(store, slug), tasks.get(store, slug, tid)
     run = tasks.last_run(task, "verify")
     if task["status"] != "verifying" or not run or run["state"] not in tasks.LIVE:
         raise Refused("기록할 검증이 없습니다.")
-    review, found = read_review(slug, task, run, runner), None
+    review, found = read_review(slug, task, run, runner, gone), None
     if task["kind"] == "change":
         files, info = risk.look(project, task)
         tasks.check_pr(project, task, info)
@@ -151,7 +159,7 @@ def judge(store, slug, tx, task, review, file, found):
                        "accepted_skips": [], "at": tasks.now()}
     skips = [c["id"] for c in review["checks"] if c["result"] == "skip"]
     if grades["review"] == "red":
-        task["rejected_head"] = review["head"]
+        task["rejected"] = tasks.result_of(task)
         if tasks.fixes_left(task):
             tasks.move(store, slug, task, "running", "검증 실패")
             tasks.request_fix(task)
@@ -159,31 +167,41 @@ def judge(store, slug, tx, task, review, file, found):
             stop_for_user(store, slug, tx, task, decisions.simple(
                 f"{task['id']} {task['title']}: {task['fix_rounds']}번 고쳐도 검증을 통과하지 못했다",
                 first_problem(review), "이 작업이 끝나지 않는다",
-                [("방향을 바꿔 한 번 더", "답에 적은 방향으로 고친다. effect는 extra_round", "orange"),
-                 ("그만두기", "작업을 닫고 목표를 나눠 다시 등록한다. effect는 cancel", "green")],
+                [("방향을 바꿔 한 번 더", "답에 적은 방향으로 고친다", "orange", "extra_round"),
+                 ("지적을 기각하고 다시 검증", "지적이 틀렸다고 보고 같은 결과를 다시 검증한다", "orange", "dismiss"),
+                 ("그만두기", "작업을 닫고 목표를 나눠 다시 등록한다", "green", "cancel")],
                 "남은 지적을 보고 방향을 정해 주면 이어서 할 수 있다"))
     elif skips:
         reasons = "; ".join(f"{c['id']}: {c['evidence']}" for c in review["checks"] if c["result"] == "skip")
         stop_for_user(store, slug, tx, task, decisions.simple(
-            f"{task['id']} {task['title']}: 확인하지 못한 검사가 있다", reasons, "그 상황에서 되는지 모른다",
-            [("다시 검증", "확인할 수 있게 준비한 뒤 다시 검증한다. effect는 resume", "green"),
-             ("그대로 받아들이기", "확인하지 못한 채 통과시킨다. effect는 accept_skip", "orange")],
+            f"{task['id']} {task['title']}: 확인하지 못한 검사가 있다", reasons,
+            f"그 상황에서 되는지 모른다. 지금 판정은 {summary(task['verdict'])}",
+            [("다시 검증", "확인할 수 있게 준비한 뒤 다시 검증한다", "green", "resume"),
+             ("그대로 받아들이기", "확인하지 못한 채 통과시킨다", worst("orange", grade), "accept_skip")],
             "확인하지 못한 것은 통과가 아니다"))
     else:
         tasks.move(store, slug, task, "passed", f"검증 통과 {MARKS[grade]}")
 
 
 def freshness(project, task):
-    """판정이 지금 PR에도 맞는지 알려 주는 한 줄. 맞으면 None."""
+    """(판정이 무효인지, 알려 줄 말). 확인하지 못하면 무효 여부는 None이다."""
     if not task["pr"] or not task["verdict"] or task["status"] in tasks.CLOSED:
-        return None
+        return False, None
     try:
         head = github.pull_request(project["repo"], task["pr"])["headRefOid"]
     except HarnessError:
-        return "지금 PR의 커밋을 확인하지 못했습니다. 판정이 아직 맞는지 모릅니다."
+        return None, "지금 PR의 커밋을 확인하지 못했습니다. 판정이 아직 맞는지 모릅니다."
     if head != task["verdict"]["head"]:
-        return "⚠️  판정 뒤 커밋이 바뀌어 이 판정은 무효입니다. 다시 검증해야 합니다."
-    return None
+        command = "harness task done" if task["status"] == "passed" else "harness verify start"
+        return True, f"⚠️  판정 뒤 커밋이 바뀌어 이 판정은 무효입니다. 다시 검증하려면 {command} {project['slug']} {task['id']}"
+    return False, None
+
+
+def summary(v):
+    """등급과 가장 큰 이유 한 줄."""
+    why = {"review": "검증 지적", "actions": "서비스 레포 Actions 등급", "outside": "맡은 경로 밖 수정",
+           "risk": v["risk"] and v["risk"]["reasons"][0][1]}[v["cause"]]
+    return f"{MARKS[v['grade']]}" + (f" {why}" if v["grade"] != "green" else "")
 
 
 def first_problem(review):
@@ -224,7 +242,7 @@ def findings_table(findings):
 def problems_text(store, slug, task):
     """수정 요청에 넣을 글. 사용자가 되돌려 보냈으면 그 답을 쓴다."""
     parts = []
-    if task["request"]["note"]:
+    if task["request"] and task["request"]["note"]:
         parts.append(task["request"]["note"])
     if task["verdict"]:
         review = store.read(f"projects/{slug}/{task['verdict']['review']['file']}")

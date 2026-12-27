@@ -22,11 +22,13 @@ def rules():
     return json.loads(resources.files("harness").joinpath("risk.json").read_text(encoding="utf-8"))
 
 
-def matches(path, patterns):
-    """`/`로 끝나면 폴더이고, `/`로 시작하면 레포 맨 위에 있는 것만이다. `/`가 없으면 파일 이름, 나머지는 전체 경로로 비교한다. 대소문자는 구분하지 않는다."""
-    path = path.casefold()
+def matches(path, patterns, exact=False):
+    """`/`로 끝나면 폴더이고, `/`로 시작하면 레포 맨 위에 있는 것만이다. `/`가 없으면 파일 이름, 나머지는 전체 경로로 비교한다. 대소문자는
+    구분하지 않는다. exact면 구분한다. Contest.java는 *Test.java가 아니다."""
+    same = str if exact else str.casefold
+    path = same(path)
     name = path.rsplit("/", 1)[-1]
-    for p in map(str.casefold, patterns):
+    for p in map(same, patterns):
         if p.endswith("/"):
             if f"/{path}".startswith(p) if p.startswith("/") else f"/{p}" in f"/{path}":
                 return True
@@ -49,17 +51,21 @@ def names(file):
     return [n for n in (file["filename"], file.get("previous_filename")) if n]
 
 
+def is_test(path):
+    return matches(path, rules()["tests"], exact=True)
+
+
 def kind_of(path, sensitive):
     gate, agent, secret, settings, code, light = rules()["kinds"]
     if matches(path, gate["match"]):
         return gate
     if matches(path, agent["match"]):
         return agent
-    if any(inside(path, s) for s in sensitive):
+    if matches(path, secret["match"]) or any(inside(path, s) for s in sensitive):
         return secret
     if matches(path, settings["match"]):
         return settings
-    if matches(path, rules()["tests"]) or matches(path, rules()["documents"]):
+    if is_test(path) or matches(path, rules()["documents"]):
         return light
     if matches(path, secret["also"]) or words(path) & set(secret["words"]):
         return secret
@@ -76,12 +82,16 @@ def score(files, sensitive=()):
     more = sum(k is kind for k, _ in rows) - 1
     reasons = [[kind["score"], f"{kind['name']}: {path}" + (f" 외 {more}개" if more else "")]]
     lines = sum(f["additions"] + f["deletions"] for f in files if not matches(f["filename"], r["generated"]))
-    deleted = sum(f["deletions"] for f in files if matches(names(f)[-1], r["tests"]))
+    deleted = sum(f["deletions"] for f in files if is_test(names(f)[-1]))
     for key, value, text in (("lines", lines, "바뀐 줄 {}줄"), ("files", len(files), "바뀐 파일 {}개"),
                              ("deleted_test_lines", deleted, "지운 테스트 {}줄")):
         limit, points = r["extras"][key]
         if value > limit:
             reasons.append([points, text.format(value)])
+    lost = [f["previous_filename"] for f in files if f.get("previous_filename") and is_test(f["previous_filename"])
+            and not is_test(f["filename"])]
+    if lost and deleted <= r["extras"]["deleted_test_lines"][0]:
+        reasons.append([r["extras"]["deleted_test_lines"][1], f"테스트가 아닌 이름으로 바꿈: {lost[0]}"])
     total = min(100, sum(p for p, _ in reasons))
     grade = next((g for g in ("red", "orange") if total >= r["grades"][g]), "green")
     return {"score": total, "grade": grade, "reasons": reasons}

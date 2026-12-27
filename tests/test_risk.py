@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest import mock
 
-from harness import github, risk, verify
+from harness import decisions, github, risk, verify
 from harness.store import HarnessError
 from tests.test_verify import FINDING, VerifyCase
 
@@ -19,13 +19,14 @@ class ScoreTest(unittest.TestCase):
 
     def test_kinds(self):
         table = {
-            "판정 장치": [".github/workflows/ci.yml", ".github/CODEOWNERS", ".githooks/commit-msg", "harness/risk.json"],
-            "에이전트 규칙": ["CLAUDE.md", "app/AGENTS.md", ".claude/settings.json", "docs/CLAUDE.md"],
+            "판정 장치": [".github/workflows/ci.yml", ".github/CODEOWNERS", ".githooks/commit-msg", "harness/templates/common.md", "harness/github.py", "harness/tasks.py", "harness/risk.json"],
+            "에이전트 규칙": ["CLAUDE.md", "app/AGENTS.md", ".claude/settings.json", "docs/CLAUDE.md", "AGENTS.override.md", ".agents/a.md", "skills/x/SKILL.md", ".cursorrules",
+                         ".github/copilot-instructions.md", ".github/instructions/a.md"],
             "민감한 코드": ["src/auth/login.ts", "src/payment/pay.ts", "db/migrations/001.sql", "supabase/migrations/1.sql",
-                       "deploy/run.sh", "src/main/java/PaymentService.java", ".env.example"],
-            "설정과 의존성": ["package.json", "Dockerfile", "app/build.gradle", "requirements.txt", "tsconfig.json"],
-            "일반 코드": ["src/order.ts", "a.py", "docs/build.js", "src/author.ts", "src/latest.py", "templates/.github/workflows/ci.yml"],
-            "문서와 테스트": ["README.md", "docs/a.md", "tests/auth/test_login.py", "src/pay.test.ts", "img/a.png"],
+                       "deploy/run.sh", "src/main/java/PaymentService.java", "src/PaymentAttest.java", ".env.test.local", "tests/.env", ".env.example"],
+            "설정과 의존성": ["package.json", "Dockerfile", "app/build.gradle", "requirements.txt", "requirements/prod.txt", "constraints.txt", "CMakeLists.txt", "tsconfig.json"],
+            "일반 코드": ["src/order.ts", "a.py", "docs/build.js", "src/Latest.kt", "src/main/java/Contest.java", "src/author.ts", "src/latest.py", "templates/.github/workflows/ci.yml"],
+            "문서와 테스트": ["README.md", "docs/a.md", "tests/auth/test_login.py", "src/pay.test.ts", "src/test/java/PayTest.java", "img/a.png"],
         }
         for kind, names in table.items():
             for name in names:
@@ -56,6 +57,11 @@ class ScoreTest(unittest.TestCase):
 
     def test_renamed_file_uses_worse_name(self):
         self.assertEqual(risk.score([f("old.txt", previous_filename="CLAUDE.md", status="renamed")])["grade"], "red")
+
+    def test_test_renamed_away_is_seen(self):
+        r = risk.score([f("docs/old.txt", 0, previous_filename="tests/test_login.py", status="renamed")])
+        self.assertEqual(r["score"], 20)
+        self.assertIn("test_login.py", r["reasons"][-1][1])
 
     def test_project_paths_only_add(self):
         self.assertEqual(self.kind("src/order/a.ts", ["src/order/"]), "민감한 코드")
@@ -129,6 +135,21 @@ class VerdictTest(VerifyCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.cli("risk", "sample", "T1", "--score", "5")
 
+    def test_red_is_visible_where_user_decides(self):
+        self.judge([f("CLAUDE.md")])
+        self.assertIn("🔴 에이전트 규칙", self.ok("status"))
+
+    def test_skip_question_shows_grade(self):
+        t = self.judge([f("CLAUDE.md")], results={"S2": "skip"})
+        d = decisions.get(self.store, "sample", t["blocked_by"]["decision"])
+        self.assertIn("🔴", d["impact"])
+        self.assertEqual(d["options"][1]["risk"], "red")
+
+    def test_wrong_sensitive_path_is_refused(self):
+        for bad in ("/src/order/", "src/*/pay", "src\\pay"):
+            with self.subTest(bad):
+                self.assertEqual(self.cli("project", "set", "sample", "--sensitive-path", bad)[0], 2)
+
     def test_report_has_no_risk(self):
         self.assertIsNone(risk.judge(None, {"kind": "report"}, None, None))
 
@@ -140,7 +161,8 @@ class VerdictTest(VerifyCase):
             self.assertIn(part, out)
         self.assertNotIn("무효", out)
         with self.info(headRefOid="1" * 40), mock.patch.object(github, "pull_files", return_value=[f("CLAUDE.md")]):
-            self.assertIn("무효", self.ok("risk", "sample", "T1"))
+            self.assertIn("harness task done", self.ok("risk", "sample", "T1"))
+            self.assertTrue(json.loads(self.ok("risk", "sample", "T1", "--json"))["verdict_stale"])
             self.assertIn("무효", self.ok("verify", "show", "sample", "T1"))
 
     def test_show_works_without_network(self):

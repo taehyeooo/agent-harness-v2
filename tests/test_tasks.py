@@ -96,6 +96,9 @@ class AddTest(TaskCase):
     def test_docs_task_can_skip_scenarios_with_reason(self):
         self.add(scenarios=[], no_scenario_reason="문서만 고친다")
 
+    def test_folder_name_with_brackets_is_fine(self):
+        self.add(owned_paths=["src/app/surveys/[id]/"])
+
     def test_report_task_needs_no_paths(self):
         self.add(kind="report", owned_paths=None)
 
