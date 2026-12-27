@@ -127,22 +127,28 @@ def cmd_task_finish(a):
 
 
 def cmd_task_cancel(a):
-    print_notes(tasks.cancel(config.open_store(), a.slug, a.id, get_runner(), a.reason))
+    print_notes(tasks.cancel(config.open_store(), a.slug, a.id, get_runner(), a.reason, a.gone))
     print(f"작업을 그만뒀습니다: {a.id}")
 
 
+def cmd_task_clean(a):
+    notes = tasks.clean(config.open_store(), a.slug, a.id, get_runner())
+    print_notes(notes)
+    return int(bool(notes))
+
+
 def cmd_task_resume(a):
-    decisions.resume(config.open_store(), a.slug, a.id)
+    decisions.resume(config.open_store(), a.slug, a.id, get_runner())
     print(f"작업을 이어 갑니다: {a.id}")
 
 
 def cmd_decision_ask(a):
-    did = decisions.ask(config.open_store(), a.slug, read_input(a.file), a.task)
+    did = decisions.ask(config.open_store(), a.slug, read_input(a.file), a.task, get_runner() if a.task else None)
     print(f"결정 요청을 만들었습니다: {did}")
 
 
 def cmd_decision_answer(a):
-    print_notes(decisions.answer(config.open_store(), a.slug, a.id, a.answer, a.effect))
+    print_notes(decisions.answer(config.open_store(), a.slug, a.id, a.answer, a.effect, get_runner()))
     print(f"답을 기록했습니다: {a.id}")
 
 
@@ -169,6 +175,8 @@ def next_step(store, slug, t):
         if d["answer"] is None:
             return f"결정 {d['id']}에 답하기: {d['problem']}"
         return f"harness task {'cancel' if d['effect'] == 'cancel' else 'resume'} {slug} {t['id']}"
+    if t["status"] == "running" and t["request"]:
+        return f"harness task resume {slug} {t['id']}"
     if t["status"] == "running" and t["kind"] == "report":
         return f"끝나면 harness task finish {slug} {t['id']}"
     return NEXT.get(t["status"], "").format(slug, t["id"])
@@ -260,7 +268,10 @@ def build_parser():
     p = task_command("finish", cmd_task_finish, "구현 완료를 기록한다")
     p.add_argument("--pr", type=int, metavar="번호")
     p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
-    task_command("cancel", cmd_task_cancel, "작업을 그만두고 정리한다").add_argument("--reason", required=True, metavar="이유")
+    p = task_command("cancel", cmd_task_cancel, "작업을 그만두고 정리한다")
+    p.add_argument("--reason", required=True, metavar="이유")
+    p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
+    task_command("clean", cmd_task_clean, "끝난 작업에 남은 작업 폴더를 정리한다")
     task_command("resume", cmd_task_resume, "답을 받은 작업을 이어 간다")
 
     group = sub.add_parser("decision", help="사용자가 정할 일을 묻고 답을 기록한다").add_subparsers(dest="action", required=True, metavar="동작")

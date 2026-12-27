@@ -39,10 +39,20 @@ def scenarios(task):
     return table(("번호", "종류", "상황", "정상 결과"), [(s["id"], s["kind"], s["do"], s["expect"]) for s in task["scenarios"]])
 
 
-def implement(project, task):
+def context(settled, continued):
+    """새 워커가 알아야 할 지난 일."""
+    parts = []
+    if continued:
+        parts.append("## 이어받는 작업\n앞선 워커의 일을 이어받는다. 브랜치에 있는 커밋과 변경을 먼저 읽고, 맞는 것은 살려서 이어 간다.")
+    if settled:
+        parts.append("## 정해진 결정\n" + "\n\n".join(settled))
+    return "".join(p + "\n\n" for p in parts)
+
+
+def implement(project, task, settled=(), continued=False):
     report = task["kind"] == "report"
     return fill("implement.md" if not report else "report.md",
                 title=task["title"], goal=task["goal"], paths=", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음",
                 constraints=bullets(task["constraints"]), measures=measures(task), scenarios=scenarios(task),
-                references=bullets(task["references"]), branch=task["branch"], base=project["base_branch"],
+                context=context(settled, continued), references=bullets(task["references"]), branch=task["branch"], base=project["base_branch"],
                 common=template(COMMON))

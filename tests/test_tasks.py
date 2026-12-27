@@ -1,11 +1,12 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from unittest import mock
 
-from harness import config, github, projects, tasks
+from harness import config, decisions, github, projects, tasks
 from harness.runners.fake import FakeRunner
 from harness.store import HarnessError, Refused
 from tests.helpers import ROOT, TempCase, git
@@ -64,6 +65,12 @@ class TaskCase(TempCase):
     def finish(self, tid="T1", **changes):
         with self.pr(tid, **changes):
             tasks.finish(self.store, "sample", tid, self.runner, pr=12)
+
+
+QUESTION = {"problem": "주문이 두 번 생긴다", "cause": "중복 요청을 막지 않는다", "impact": "하루 3건",
+            "options": [{"title": "요청 키", "how": "키를 저장한다", "cost": "낮음", "risk": "green"},
+                        {"title": "락", "how": "행을 잠근다", "cost": "중간", "risk": "orange", "why_not": "느려진다"}],
+            "recommended": 1, "reasons": ["간단하다"], "after": "구현한다", "undo": "쉬움"}
 
 
 class AddTest(TaskCase):
@@ -206,6 +213,66 @@ class StartTest(TaskCase):
         with self.assertRaises(Refused):
             tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
 
+    def living(self):
+        return [f.stem for f in self.runner._dir().glob("*.json") if self.runner.status(f.stem) == "working"]
+
+    def test_error_after_session_started_leaves_one_worker(self):
+        self.add()
+        original = self.runner.start
+
+        def start(*a):
+            original(*a)
+            raise HarnessError("시간 초과")
+        with mock.patch.object(self.runner, "start", start), self.assertRaises(HarnessError):
+            self.start()
+        self.assertEqual((self.task()["status"], self.living()), ("todo", []))
+        with mock.patch.object(self.runner, "start", start), mock.patch.object(self.runner, "stop", return_value=False):
+            with self.assertRaises(HarnessError):
+                self.start()
+        self.assertEqual((self.task()["status"], self.task()["runs"][-1]["state"]), ("running", "starting"))
+        self.start(replace=True)
+        self.assertEqual(len(self.living()), 1)
+
+    def test_replace_or_cancel_during_start(self):
+        for tid, act in (("T1", lambda: self.start("T1", replace=True)),
+                         ("T2", lambda: tasks.cancel(self.store, "sample", "T2", self.runner, "그만"))):
+            self.add(owned_paths=[f"{tid}/"])
+            original, before = self.runner.start, len(self.living())
+
+            def start(*a):
+                self.runner.start = original
+                act()
+                return original(*a)
+            self.runner.start = start
+            with self.subTest(tid), self.assertRaises(Refused):
+                self.start(tid)
+            self.assertEqual(len(self.living()) - before, 1 if tid == "T1" else 0)
+
+    def test_replace_without_record_needs_gone(self):
+        self.add()
+        self.start()
+        (config.config_dir() / "workers.json").unlink()
+        with self.assertRaises(Refused):
+            self.start(replace=True)
+        self.start(replace=True, gone=True)
+
+    def test_replace_after_folder_was_deleted(self):
+        self.add()
+        self.start()
+        path = Path(self.worker()["path"])
+        (path / "b.txt").write_text("b", encoding="utf-8")
+        git(path, "add", ".")
+        git(path, "commit", "-q", "-m", "work")
+        shutil.rmtree(path)
+        self.start(replace=True)
+        self.assertTrue((Path(self.worker()["path"]) / "b.txt").exists())
+
+    def test_replaced_worker_knows_it_continues(self):
+        self.add()
+        self.start()
+        self.start(replace=True)
+        self.assertIn("이어받는다", (Path(self.worker()["path"]) / ".harness/brief.md").read_text(encoding="utf-8"))
+
     def test_missing_local_path(self):
         projects.add(self.store, "other", repo="o/other")
         tasks.add(self.store, "other", spec())
@@ -260,6 +327,51 @@ class FinishTest(TaskCase):
         self.assertTrue((path / "left.txt").exists())
         self.assertTrue(any(str(path) in n for n in notes))
 
+    def test_failed_worker_is_not_finished(self):
+        with self.pr():
+            self.runner.set_status(self.worker()["handle"], "failed")
+            with self.assertRaises(Refused):
+                tasks.finish(self.store, "sample", "T1", self.runner, pr=12)
+
+    def test_decision_during_finish_keeps_task_blocked(self):
+        with self.pr() as pull:
+            info = pull.return_value
+
+            def look(*a):
+                decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+                return info
+            pull.side_effect = look
+            with self.assertRaises(Refused):
+                tasks.finish(self.store, "sample", "T1", self.runner, pr=12)
+        self.assertEqual(self.task()["status"], "blocked")
+
+    def test_cancel_keeps_commits_that_are_only_here(self):
+        path = Path(self.worker()["path"])
+        with self.pr():
+            pass
+        notes = tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        self.assertTrue(path.exists())
+        self.assertTrue(any("올리지 않은 커밋" in n for n in notes))
+        self.assertEqual(self.cli("task", "clean", "sample", "T1")[0], 1)
+        git(path, "reset", "-q", "--hard", "main")
+        self.ok("task", "clean", "sample", "T1")
+        self.assertFalse(path.exists())
+        self.assertEqual(config.workers(), {})
+
+    def test_cancel_after_failed_start_cleans_folder(self):
+        self.add(owned_paths=["x/"])
+        with mock.patch.object(self.runner, "start", side_effect=HarnessError("고장")), self.assertRaises(HarnessError):
+            self.start("T2")
+        path = Path(self.worker("T2")["path"])
+        self.assertTrue(path.exists())
+        self.assertEqual(tasks.cancel(self.store, "sample", "T2", self.runner, "그만"), [])
+        self.assertFalse(path.exists())
+
+    def test_cancel_with_gone(self):
+        with mock.patch.object(self.runner, "stop", return_value=False):
+            self.ok("task", "cancel", "sample", "T1", "--reason", "그만", "--gone")
+        self.assertEqual(self.task()["status"], "cancelled")
+
     def test_cancel_refused_when_worker_cannot_stop(self):
         with mock.patch.object(self.runner, "stop", return_value=False), self.assertRaises(Refused):
             tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
@@ -278,3 +390,17 @@ class ReportKindTest(TaskCase):
         t = self.task()
         self.assertEqual(t["status"], "verifying")
         self.assertEqual(self.store.read(f"projects/sample/{t['report_file']}")["text"], "# 결과")
+
+    def test_old_report_is_not_taken_from_new_worker(self):
+        self.add(kind="report", owned_paths=None)
+        self.start()
+        report = Path(self.worker()["path"]) / ".harness/report.md"
+        report.write_text("예전 결과", encoding="utf-8")
+        self.start(replace=True)
+        self.runner.set_status(self.worker()["handle"], "finished")
+        with self.assertRaises(Refused):
+            tasks.finish(self.store, "sample", "T1", self.runner)
+        report.write_text("쓰던 보고서", encoding="utf-8")
+        notes = tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        self.assertTrue(report.exists())
+        self.assertTrue(any("보고서" in n for n in notes))

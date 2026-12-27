@@ -2,9 +2,10 @@
 import json
 import shutil
 import subprocess
+import time
 
 from harness.runners.base import Runner
-from harness.store import HarnessError
+from harness.store import HarnessError, run_git
 
 ENDED = {"succeeded": "finished", "failed": "failed", "stopped": "failed", "abandoned": "failed"}
 
@@ -20,7 +21,7 @@ def orca(*args):
         raise HarnessError(f"Orca가 답하지 않습니다: {args[0]} {args[1]}") from None
     try:
         data = json.loads(r.stdout)
-        if data["ok"]:
+        if data["ok"] and isinstance(data["result"], dict):
             return data["result"]
         message = data["error"]["message"]
     except (ValueError, KeyError, TypeError):
@@ -31,21 +32,29 @@ def orca(*args):
 class OrcaRunner(Runner):
     name = "orca"
 
-    def __init__(self, call=orca):
-        self.call = call
+    def __init__(self, call=orca, wait=2):
+        self.call, self.wait = call, wait
 
     def prepare(self, repo, name, branch, base):
         r = self.call("worktree", "create", "--repo", f"path:{repo}", "--name", name, "--branch", branch,
                       "--base-branch", base, "--no-parent", "--setup", "inherit")
         try:
-            return r["worktree"]["path"]
+            path = r["worktree"]["path"]
         except (KeyError, TypeError):
             raise HarnessError("Orca가 작업 폴더 경로를 돌려주지 않았습니다.") from None
+        # 이미 있는 브랜치면 Orca는 번호를 붙인 새 브랜치를 만든다. 원래 브랜치로 바꾼다.
+        actual = run_git(path, "branch", "--show-current").stdout.strip()
+        if actual != branch:
+            run_git(path, "switch", "-q", branch)
+            run_git(repo, "branch", "-D", actual)
+        return path
 
     def start(self, path, brief, title, agent):
         r = self.call("orchestration", "worker-start", "--environment", "local", "--spec-file", str(brief),
                       "--task-title", title, "--agent", agent, "--worktree", f"path:{path}")
         if not r.get("dispatchId") or r.get("failedStage"):
+            if r.get("dispatchId"):
+                self.stop(r["dispatchId"])
             raise HarnessError(f"워커를 시작하지 못했습니다: {r.get('failedStage') or '번호가 없습니다'}")
         return r["dispatchId"]
 
@@ -57,11 +66,20 @@ class OrcaRunner(Runner):
         return ENDED.get(r.get("state")) or ("working" if r.get("liveness") == "live" else "unknown")
 
     def stop(self, handle):
+        """일이 끝난 것과 세션이 닫힌 것은 다르다. 세션이 닫힌 것까지 확인한다."""
         try:
             r = self.call("orchestration", "worker-stop", "--dispatch", handle)
+            if r.get("alreadySettled"):
+                self.call("orchestration", "worker-release", "--dispatch", handle)
+            for left in (3, 2, 1, 0):
+                r = self.call("orchestration", "worker-show", "--dispatch", handle)
+                if r.get("state") in ENDED and r.get("liveness") == "exited":
+                    return True
+                if left:
+                    time.sleep(self.wait)
         except HarnessError:
-            return False
-        return r.get("state") in ENDED
+            pass
+        return False
 
     def send(self, handle, title, body_file):
         r = self.call("orchestration", "send", "--to", f"dispatch:{handle}", "--subject", title,
@@ -69,13 +87,18 @@ class OrcaRunner(Runner):
         return _new_dispatch(r) or handle
 
     def find(self, path):
-        for w in self.call("orchestration", "worker-list", "--environment", "local", "--limit", "100").get("workers", []):
-            if str(w.get("workspace", "")).endswith(f"::{path}") and w.get("state") not in ENDED:
-                return w["dispatchId"]
-        return None
+        more = ()
+        while True:
+            r = self.call("orchestration", "worker-list", "--environment", "local", "--limit", "100", *more)
+            for w in r.get("workers", []):
+                if str(w.get("workspace", "")).endswith(f"::{path}") and w.get("liveness") != "exited":
+                    return w["dispatchId"]
+            if not r.get("nextCursor"):
+                return None
+            more = ("--cursor", r["nextCursor"])
 
     def remove(self, repo, path):
-        self.call("worktree", "rm", "--worktree", f"path:{path}", "--delete-branch")
+        self.call("worktree", "rm", "--worktree", f"path:{path}")  # 브랜치는 남긴다
 
 
 def _new_dispatch(receipt):

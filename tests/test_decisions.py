@@ -1,15 +1,14 @@
 import json
+from pathlib import Path
+from unittest import mock
 
 from harness import decisions, tasks
 from harness.store import HarnessError, Refused
-from tests.test_tasks import TaskCase
+from tests.test_tasks import QUESTION, TaskCase
 
 
 def question(**changes):
-    return {"problem": "주문이 두 번 생긴다", "cause": "중복 요청을 막지 않는다", "impact": "하루 3건",
-            "options": [{"title": "요청 키", "how": "키를 저장한다", "cost": "낮음", "risk": "green"},
-                        {"title": "락", "how": "행을 잠근다", "cost": "중간", "risk": "orange", "why_not": "느려진다"}],
-            "recommended": 1, "reasons": ["간단하다"], "after": "구현한다", "undo": "쉬움", **changes}
+    return {**QUESTION, **changes}
 
 
 class DecisionTest(TaskCase):
@@ -19,10 +18,13 @@ class DecisionTest(TaskCase):
         self.start()
 
     def ask(self, tid="T1", **changes):
-        return decisions.ask(self.store, "sample", question(**changes), tid)
+        return decisions.ask(self.store, "sample", question(**changes), tid, self.runner)
 
     def answer(self, effect, did="D1"):
-        return decisions.answer(self.store, "sample", did, "1", effect)
+        return decisions.answer(self.store, "sample", did, "1", effect, self.runner)
+
+    def end_worker(self):
+        self.runner.set_status(self.worker()["handle"], "finished")
 
     def test_ask_blocks_and_resume_returns(self):
         self.ask()
@@ -37,7 +39,38 @@ class DecisionTest(TaskCase):
         with self.assertRaises(Refused):
             self.answer("resume")
 
+    def test_answer_reaches_the_worker(self):
+        self.ask()
+        self.answer("resume")
+        sent = self.runner._load(self.worker()["handle"])["sent"]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("키를 저장한다", sent[0])
+
+    def test_answer_can_be_sent_again(self):
+        self.ask()
+        with mock.patch.object(self.runner, "send", side_effect=HarnessError("고장")):
+            self.assertTrue(self.answer("resume"))
+        self.assertIn("task resume", self.ok("status"))
+        self.end_worker()
+        with self.assertRaises(Refused):
+            tasks.finish(self.store, "sample", "T1", self.runner, pr=12)
+        self.ok("task", "resume", "sample", "T1")
+        self.assertEqual(len(self.runner._load(self.worker()["handle"])["sent"]), 1)
+
+    def test_new_worker_reads_past_answers(self):
+        self.ask()
+        self.answer("resume")
+        self.start(replace=True)
+        self.assertIn("키를 저장한다", (Path(self.worker()["path"]) / ".harness/brief.md").read_text(encoding="utf-8"))
+
+    def test_living_worker_keeps_its_files(self):
+        self.ask()
+        self.add()
+        with self.assertRaises(Refused):
+            self.start("T2")
+
     def test_answer_is_kept_when_there_is_no_room(self):
+        self.end_worker()
         self.ask()
         self.add()  # 같은 경로
         self.start("T2")
@@ -68,6 +101,7 @@ class DecisionTest(TaskCase):
         self.assertEqual(self.task()["status"], "cancelled")
 
     def test_blocked_task_does_not_take_a_slot(self):
+        self.end_worker()
         self.ask()
         self.add()
         self.start("T2")

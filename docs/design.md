@@ -101,6 +101,7 @@ projects/<slug>/
   project.json
   tasks/T1.json
   reviews/T1-1.json
+  reports/T2-1.json
   lessons/L1.json
   decisions/D1.json
 ```
@@ -165,7 +166,11 @@ projects/<slug>/
   "branch": "feat/order-once",
   "pr": 12,
   "head": "<커밋 40자리>",
+  "report_file": null,
+  "no_scenario_reason": null,
   "fix_rounds": 0,
+  "extra_rounds": 0,
+  "request": null,
   "blocked_by": null,
   "verdict": null,
   "history": [{"at": "2027-01-05T10:00:00+09:00", "event": "started"}]
@@ -173,6 +178,8 @@ projects/<slug>/
 ```
 
 `kind`는 `change`와 `report` 둘이다. `report`는 구조 분석처럼 PR이 없는 작업이다. `pr`과 `head` 대신 `report_file`을 적고, 검증 워커가 보고서의 근거를 확인한다. 위험도는 매기지 않는다.
+
+`request`는 아직 워커에 전달하지 않은 답이나 수정 요청이다. 전달하기 전에는 완료를 기록할 수 없다.
 
 ### 판정 verdict
 
@@ -201,8 +208,18 @@ projects/<slug>/
   "schema": 1,
   "id": "D1",
   "task": "T1",
-  "question": "중복 주문을 무엇으로 막을까",
-  "options": [{"n": 1, "title": "요청 키", "recommended": true}, {"n": 2, "title": "락"}],
+  "problem": "같은 주문이 두 번 만들어진다",
+  "cause": "중복 요청을 막는 장치가 없다",
+  "impact": "하루 3건",
+  "options": [
+    {"title": "요청 키", "how": "요청마다 키를 저장한다", "cost": "낮음", "risk": "green"},
+    {"title": "락", "how": "주문 행을 잠근다", "cost": "중간", "risk": "orange", "why_not": "느려진다"}
+  ],
+  "recommended": 1,
+  "reasons": ["고칠 곳이 적다"],
+  "after": "고르면 T1을 이어서 구현한다",
+  "undo": "쉬움. 키를 쓰지 않으면 된다",
+  "asked_at": "2027-01-05T10:30:00+09:00",
   "answer": null,
   "effect": null,
   "answered_at": null
@@ -274,16 +291,21 @@ projects/<slug>/
 
 | 함수 | 하는 일 |
 |---|---|
-| `prepare(repo, name, branch, base)` | 세션 없이 작업 폴더만 만들고 경로를 돌려준다 |
+| `prepare(repo, name, branch, base)` | 세션 없이 작업 폴더만 만들고 경로를 돌려준다. 브랜치가 이미 있으면 그대로 펼친다 |
 | `start(path, brief, title, agent)` | 그 폴더에 세션을 띄우고 `handle`을 돌려준다 |
 | `status(handle)` | 일하는 중, 끝남, 실패, 모름 중 하나 |
-| `stop(handle)` | 멈췄다고 확인되면 참 |
+| `stop(handle)` | 세션이 닫혔다고 확인되면 참. 일이 끝난 것만으로는 참이 아니다 |
 | `send(handle, title, body)` | 같은 세션에 일을 더 보낸다 |
 | `find(path)` | 그 폴더에서 돌고 있는 세션을 찾는다. 기록 전에 꺼진 경우를 복구할 때 쓴다 |
-| `remove(repo, path)` | 작업 폴더를 지운다. 커밋하지 않은 변경이 있으면 지우지 않는다 |
+| `remove(repo, path)` | 작업 폴더를 지우고 브랜치는 남긴다. 커밋하지 않은 변경이 있으면 지우지 않는다 |
 
 폴더 만들기와 세션 시작을 나눈 이유는 순서 때문이다. 폴더를 만들고, `workers.json`에 적고, 지시문과 실행 전 검사 훅을 넣은 다음에 세션을 띄운다. 그래서 워커의 첫 도구 호출부터 워커로 구분된다. Orca에서 이 순서가 되는 것을 2단계에서 확인했다.
 
+- 준비하는 동안 다른 명령이 작업을 바꾸거나 그만두면, 먼저 시작한 쪽이 자기 세션을 멈추고 물러난다.
+- 시작 오류가 나도 세션이 떴을 수 있다. 세션이 없거나 멈춘 것을 확인한 뒤에만 다시 시작할 수 있는 상태로 돌린다.
+- 결정을 기다리는 작업도 세션이 살아 있으면 자리와 파일을 차지한다. 일을 마치고 쉬는 세션은 자리를 비운다.
+- 사용자의 답은 같은 세션에 보낸다. 새 워커로 바꾸면 지난 결정을 지시문에 넣는다.
+- 올리지 않은 커밋, 커밋하지 않은 변경, 기록하지 않은 보고서가 있으면 폴더를 지우지 않고 알린다.
 - `status`가 모름이면 끝난 것으로 치지 않는다.
 - 시작이 실패하면 자동으로 다시 띄우지 않는다. 같은 작업에 워커 둘이 붙는 일을 막는다.
 - 클로드 데스크톱은 외부 프로그램이 세션을 시작하고 완료를 확인하는 공식 방법을 문서에서 찾지 못했다. 그래서 첫 실행기에서 뺐다.
@@ -305,10 +327,11 @@ projects/<slug>/
 | `sync` | 상태 폴더를 원격과 맞춘다. 충돌하면 멈추고 알린다 | 1 |
 | `task add <slug> --file <작업.json>` | 작업을 등록한다. 빠진 칸이 있으면 거절한다 | 2 |
 | `task brief <slug> <id>` | 지시문을 미리 본다 | 2 |
-| `task start <slug> <id> [--replace]` | 한도와 겹침을 확인하고 워커를 띄운다 | 2 |
+| `task start <slug> <id> [--replace] [--gone]` | 한도와 겹침을 확인하고 워커를 띄운다 | 2 |
 | `task finish <slug> <id> --pr <번호>` | GitHub에서 PR head를 읽어 완료를 기록한다 | 2 |
-| `task cancel <slug> <id> --reason <이유>` | 작업을 그만두고 정리한다 | 2 |
-| `task resume <slug> <id>` | 답은 받았지만 자리가 없어 못 푼 작업을 이어 간다 | 2 |
+| `task cancel <slug> <id> --reason <이유> [--gone]` | 작업을 그만두고 정리한다 | 2 |
+| `task clean <slug> <id>` | 끝난 작업에 남은 작업 폴더를 정리한다 | 2 |
+| `task resume <slug> <id>` | 답은 받았지만 자리가 없거나 전달에 실패한 작업을 이어 간다 | 2 |
 | `verify start <slug> <id> [--replace]` | 다른 세션으로 검증 워커를 띄운다 | 3 |
 | `verify record <slug> <id> --file <review.json>` | 결과를 검사하고 최종 판정을 낸다 | 3 |
 | `task retry <slug> <id>` | 지적을 같은 워커에 보낸다. 세 번 고쳤으면 거절한다 | 3 |

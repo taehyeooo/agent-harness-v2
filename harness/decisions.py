@@ -55,27 +55,47 @@ def build(data):
     return data
 
 
-def ask(store, slug, data, tid=None):
-    data = build(data)
+def text_of(d):
+    """워커가 읽을 결정. 답이 선택지 번호면 내용을 풀어 준다."""
+    rows, a = [f"- 문제: {d['problem']}"], d["answer"]
+    if a.isdigit() and 0 < int(a) <= len(d["options"]):
+        o = d["options"][int(a) - 1]
+        a = f"{o['title']}. {o['how']}"
+    return "\n".join([*rows, f"- 사용자의 답: {a}"])
+
+
+def settled(store, slug, tid):
+    return [text_of(d) for _, d in all_decisions(store, slug) if d["task"] == tid and d["answer"] is not None]
+
+
+def ask(store, slug, data, tid=None, runner=None):
+    data, ended = build(data), None
+    if tid and runner:
+        run = tasks.last_run(tasks.get(store, slug, tid), "implement")
+        if run and run["state"] == "running" and tasks.worker_status(slug, tid, run, runner) == "finished":
+            ended = run["id"]
     with store.transaction(f"decision: {slug} 결정 요청") as tx:
         projects.require(tx.read(projects.rel(slug)), slug)
         did = f"D{max([int(d['id'][1:]) for _, d in all_decisions(store, slug)], default=0) + 1}"
         if tid:
-            block(store, slug, tx, tid, did)
+            block(store, slug, tx, tid, did, ended)
         tx.write(rel(slug, did), {"schema": SCHEMA, "id": did, "task": tid, **data, "asked_at": tasks.now(),
                                   "answer": None, "effect": None, "answered_at": None})
     return did
 
 
-def block(store, slug, tx, tid, did):
+def block(store, slug, tx, tid, did, ended=None):
+    """ended는 일을 마치고 쉬는 실행이다. 그 세션은 파일을 고치지 않으므로 자리를 비운다."""
     task = tasks._require(tx.read(tasks.rel(slug, tid)), tid)
+    if ended:
+        tasks.find_run(task, ended)["state"] = "finished"
     before = task["status"]
     tasks.move(store, slug, task, "blocked", f"사용자 결정 기다림 {did}")
     task["blocked_by"] = {"decision": did, "from": before}
     tx.write(tasks.rel(slug, tid), task)
 
 
-def answer(store, slug, did, text, effect):
+def answer(store, slug, did, text, effect, runner):
     """답을 먼저 남긴다. 지금 이어 갈 자리가 없으면 작업은 막힌 채로 두고 이유를 돌려준다."""
     if effect not in EFFECTS:
         raise HarnessError(f"effect는 {', '.join(EFFECTS)} 중 하나입니다.")
@@ -94,8 +114,8 @@ def answer(store, slug, did, text, effect):
     if not d["task"] or effect == "cancel":
         return []
     try:
-        resume(store, slug, d["task"])
-    except Refused as e:
+        resume(store, slug, d["task"], runner)
+    except HarnessError as e:
         return [f"답은 기록했지만 아직 이어 갈 수 없습니다. 나중에 harness task resume {slug} {d['task']}\n{e}"]
     return []
 
@@ -108,7 +128,16 @@ def check_effect(task, effect):
         raise HarnessError("accept_skip은 검증하던 작업에만 쓸 수 있습니다.")
 
 
-def resume(store, slug, tid):
+def resume(store, slug, tid, runner):
+    """막힌 작업을 풀고, 워커가 알아야 할 답이 있으면 보낸다. 풀었는데 못 보냈으면 다시 부르면 보낸다."""
+    task = tasks.get(store, slug, tid)
+    if task["status"] != "running" or not task["request"]:
+        unblock(store, slug, tid)
+    if tasks.get(store, slug, tid)["request"]:
+        tasks.deliver(store, slug, tid, runner)
+
+
+def unblock(store, slug, tid):
     with store.transaction(f"task: {slug} {tid} 이어 가기") as tx:
         task = tasks._require(tx.read(tasks.rel(slug, tid)), tid)
         if task["status"] != "blocked":
@@ -119,6 +148,8 @@ def resume(store, slug, tid):
         if d["effect"] == "cancel":
             raise Refused("그만두기로 한 작업입니다. harness task cancel을 실행하세요.")
         apply(store, slug, task, d["effect"])
+        if task["status"] == "running":
+            task["request"] = {"kind": "answer", "note": text_of(d)}
         task["blocked_by"] = None
         tx.write(tasks.rel(slug, tid), task)
 
