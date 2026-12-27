@@ -1,0 +1,50 @@
+"""프로젝트 등록과 조회."""
+import re
+
+from harness.store import HarnessError, Refused, SCHEMA
+
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]{1,38}")
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
+DEFAULTS = {"base_branch": "main", "test_command": None, "docs": [], "sensitive_paths": [],
+            "deploy_commands": [], "paid_commands": []}
+
+
+def rel(slug):
+    if not SLUG.fullmatch(slug):
+        raise HarnessError("프로젝트 이름은 소문자, 숫자, 하이픈으로 2자에서 39자까지 씁니다.")
+    return f"projects/{slug}/project.json"
+
+
+def _check(fields):
+    if not REPO.fullmatch(fields.get("repo", "o/r")):
+        raise HarnessError("레포는 owner/name 모양으로 적습니다.")
+
+
+def add(store, slug, **fields):
+    _check(fields)
+    path = rel(slug)
+    with store.transaction(f"project: {slug} 등록") as tx:
+        if tx.read(path):
+            raise Refused(f"이미 있는 프로젝트입니다: {slug}")
+        tx.write(path, {"schema": SCHEMA, "slug": slug, **DEFAULTS, **fields})
+
+
+def update(store, slug, **fields):
+    _check(fields)
+    path = rel(slug)
+    with store.transaction(f"project: {slug} 설정 변경") as tx:
+        tx.write(path, {**require(tx.read(path), slug), **fields})
+
+
+def get(store, slug):
+    return require(store.read(rel(slug)), slug)
+
+
+def require(project, slug):
+    if not project:
+        raise Refused(f"없는 프로젝트입니다: {slug}")
+    return project
+
+
+def all_projects(store):
+    return [store.read(f) for f in store.files("*/project.json")]
