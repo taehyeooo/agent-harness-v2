@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from harness import brief, config, decisions, github, learn, projects, report, risk, tasks
+from harness import brief, config, decisions, github, learn, projects, risk, tasks
 from harness.risk import MARKS, worst
 from harness.store import HarnessError, Refused, SCHEMA, read_json, run_git
 
@@ -221,6 +221,18 @@ def stop_for_user(store, slug, tx, task, question):
     task["blocked_by"] = {"decision": did, "from": before}
 
 
+def big(verdict):
+    """그림으로 보여 줄 만큼 큰 변경인지. 위험도가 크기 점수를 매긴 것과 같은 기준을 쓴다."""
+    texts = [why for _, why in (verdict["risk"] or {"reasons": []})["reasons"]]
+    return any(t.startswith(("바뀐 줄", "바뀐 파일")) for t in texts)
+
+
+def picture(review, verdict):
+    if review.get("diagram"):
+        return f"```mermaid\n{review['diagram']}\n```"
+    return "큰 변경인데 그림이 없습니다. 구조 설명을 보세요." if big(verdict) else None
+
+
 def show(store, slug, tid):
     """검증 결과를 사람이 읽게 쓴다."""
     task = tasks.get(store, slug, tid)
@@ -228,7 +240,7 @@ def show(store, slug, tid):
     if not v:
         raise Refused(f"{tid}에는 판정이 없습니다.")
     review = store.read(f"projects/{slug}/{v['review']['file']}")
-    parts = [f"## {MARKS[v['grade']]} {tid} {task['title']}", f"### 의도\n{review['intent']}", f"### 구조\n{review['architecture']}", report.picture(review, v),
+    parts = [f"## {MARKS[v['grade']]} {tid} {task['title']}", f"### 의도\n{review['intent']}", f"### 구조\n{review['architecture']}", picture(review, v),
              "### 확인한 것\n" + brief.table(("번호", "결과", "근거"), [(c["id"], c["result"], c["evidence"]) for c in review["checks"]])]
     if review["findings"]:
         parts.append("### 지적\n" + findings_table(review["findings"]))

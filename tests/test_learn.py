@@ -7,7 +7,7 @@ from harness.store import HarnessError, Refused
 from tests.test_tasks import QUESTION, TaskCase
 from tests.test_verify import FINDING, VerifyCase
 
-DRAFT = {"cause": "red", "task": "T1", "evidence": "중복 요청을 막는 키가 없었다", "rule": "주문을 만드는 요청에는 중복 방지 키를 넣는다", "where": "CLAUDE.md"}
+DRAFT = {"task": "T1", "evidence": "중복 요청을 막는 키가 없었다", "rule": "주문을 만드는 요청에는 중복 방지 키를 넣는다", "where": "CLAUDE.md"}
 
 
 class LearnTest(VerifyCase):
@@ -34,14 +34,19 @@ class LearnTest(VerifyCase):
 
     def test_applied_rule_lives_in_the_repo(self):
         self.propose()
-        with self.assertRaises(Refused):
+        with self.assertRaises(Refused), self.info(state="MERGED"):
             learn.applied(self.store, "sample", "L1", 7)
         learn.answer(self.store, "sample", "L1", "approve")
-        learn.applied(self.store, "sample", "L1", 7)
+        for state in ("OPEN", "CLOSED"):
+            with self.assertRaises(Refused), self.info(state=state):
+                learn.applied(self.store, "sample", "L1", 7)
+        self.assertIn(DRAFT["rule"], self.brief())
+        with self.info(state="MERGED"):
+            learn.applied(self.store, "sample", "L1", 7)
         self.assertNotIn(DRAFT["rule"], self.brief())
 
     def test_bad_drafts(self):
-        for bad in ({"rule": " "}, {"cause": "기분"}, {"task": "T9"}, {"where": "../x"}, {"status": "approved"}):
+        for bad in ({"rule": " "}, {"source": "없는 것"}, {"task": "T9"}, {"where": "../x"}, {"status": "approved"}):
             with self.subTest(bad), self.assertRaises(HarnessError):
                 self.propose(**bad)
 
@@ -50,30 +55,53 @@ class LearnTest(VerifyCase):
         with self.assertRaises(Refused):
             self.propose(evidence="또 나옴")
 
-    def test_candidates_come_from_red_and_reject(self):
-        self.assertEqual(learn.candidates(self.store, "sample"), [])
+    def sources(self):
+        return [r["source"] for r in learn.candidates(self.store, "sample")]
+
+    def test_each_failure_is_its_own_candidate(self):
+        self.assertEqual(self.sources(), [])
         self.verify()
-        self.review(findings=[FINDING, {**FINDING, "severity": "low", "summary": "이름"}])
+        self.review(results={"S1": "fail"}, findings=[FINDING, {**FINDING, "summary": "인증 없음"}, {**FINDING, "severity": "low"}])
         self.record()
-        rows = learn.candidates(self.store, "sample")
-        self.assertEqual([(r["task"], r["cause"], r["evidence"]) for r in rows], [("T1", "red", "중복")])
+        first = self.sources()
+        self.assertEqual(len(first), 3)
+        self.assertIn(first[0], self.ok("learn", "list", "sample"))
+        self.propose(source=first[0])
+        self.assertEqual(self.sources(), first[1:])
         self.fix()
+        self.round(findings=[{**FINDING, "summary": "전혀 다른 문제"}])
+        self.assertEqual(len(self.sources()), 3)
+        self.assertEqual(learn.lessons(self.store, "sample")[0]["cause"], "red")
+
+    def test_reject_is_a_candidate(self):
         self.round()
-        self.assertEqual(len(learn.candidates(self.store, "sample")), 1)  # 고친 뒤에도 남는다
         did = decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
         decisions.answer(self.store, "sample", did, "이름을 바꿔 주세요", "reject", self.runner)
-        self.assertEqual({r["cause"] for r in learn.candidates(self.store, "sample")}, {"red", "reject"})
-        self.assertIn("learn", self.ok("learn", "list", "sample"))
-        self.propose()
-        self.propose(cause="reject", rule="이름 규칙")
-        self.assertEqual(learn.candidates(self.store, "sample"), [])
+        rows = learn.candidates(self.store, "sample")
+        self.assertEqual([(r["source"], r["cause"], r["evidence"]) for r in rows], [("D1", "reject", "이름을 바꿔 주세요")])
+        self.propose(source="D1")
+        self.assertEqual(self.sources(), [])
+
+    def test_wrong_finding_is_not_learned(self):
+        for _ in range(4):
+            self.verify()
+            self.review(findings=[FINDING])
+            self.record()
+            if self.task()["status"] == "blocked":
+                break
+            self.fix()
+        before = len(self.sources())
+        did = decisions.all_decisions(self.store, "sample")[-1][1]["id"]
+        decisions.answer(self.store, "sample", did, "틀린 지적", "dismiss", self.runner)
+        self.assertEqual(len(self.sources()), before - 1)
 
     def test_cli(self):
         f = self.tmp / "l.json"
         f.write_text(json.dumps(DRAFT), encoding="utf-8")
         self.assertIn("L1", self.ok("learn", "propose", "sample", "--file", f))
         self.ok("learn", "answer", "sample", "L1", "--answer", "approve")
-        self.ok("learn", "applied", "sample", "L1", "--pr", "7")
+        with self.info(state="MERGED"):
+            self.ok("learn", "applied", "sample", "L1", "--pr", "7")
         self.assertIn("applied", self.ok("learn", "list", "sample"))
 
 
@@ -81,8 +109,8 @@ class DecisionShowTest(TaskCase):
     def test_format(self):
         decisions.ask(self.store, "sample", QUESTION)
         out = self.ok("decision", "show", "sample", "D1")
-        for part in ("## 🔧 결정 요청: 주문이 두 번 생긴다", "⭐ **추천: 1️⃣ 요청 키** · 낮음 · 🟢", "🐛 **무슨 문제**", "🔍 **원인**", "📉 **영향**",
-                     "1️⃣ **요청 키** ⭐ 추천", "2️⃣ **락**", "💰 중간 · 🟠", "✅ **왜 1️⃣?**", "❌ **왜 2️⃣은 아님?**", "느려진다", "🛠️ **고르면**",
+        for part in ("## 🔧 결정 요청: 주문이 두 번 생긴다", "⭐ **추천: 1️⃣ 요청 키** · 낮음 · 🟢 낮음", "🐛 **무슨 문제**", "🔍 **원인**", "📉 **영향**",
+                     "1️⃣ **요청 키** ⭐ 추천", "2️⃣ **락**", "💰 중간 · 🟠 중간", "✅ **왜 1️⃣?**", "❌ **왜 2️⃣은 아님?**", "느려진다", "🛠️ **고르면**",
                      "↩️ **되돌리기**", "👉 **답:** 1️⃣ / 2️⃣ / 다른 방법"):
             self.assertIn(part, out)
         self.assertLess(out.index("추천: 1️⃣"), out.index("무슨 문제"))
@@ -99,18 +127,71 @@ class DecisionShowTest(TaskCase):
         self.assertIn("고른 답: 요청 키", self.ok("decision", "show", "sample", did))
 
 
+    def test_answer_as_shown_on_screen(self):
+        d = {"options": [{"title": "가"}, {"title": "나"}]}
+        for text in ("2", "2️⃣", "2⃣", "2번", " 2. "):
+            with self.subTest(text):
+                self.assertEqual(decisions.picked(d, text), d["options"][1])
+        for text in ("3️⃣", "2번 말고 다른 것", "0"):
+            self.assertIsNone(decisions.picked(d, text))
+
+
 class ReportTest(VerifyCase):
     DIAGRAM = "flowchart LR\n  A[버튼] --> B[주문]"
+
+    def report(self, **info):
+        with self.info(**info):
+            return self.ok("report", "sample")
 
     def test_order_and_content(self):
         self.round()
         self.add(owned_paths=["x/"], title="다음 일")
-        decisions.ask(self.store, "sample", QUESTION)
-        out = self.ok("report", "sample")
+        decisions.ask(self.store, "sample", {**QUESTION, "problem": "주문이\n두 번 생긴다"})
+        out = self.report()
         parts = ["## 한 일", "## 테스트 결과", "## 남은 일", "## 정할 것"]
         self.assertEqual(sorted(parts, key=out.index), parts)
-        for text in ("중복 주문 막기", "M1", "다음 일", "주문이 두 번 생긴다", "🟢"):
+        for text in ("중복 주문 막기", "M1", "다음 일", "주문이 두 번 생긴다", "🟢", "PR #12 병합"):
             self.assertIn(text, out)
+
+    def test_changed_commit_is_not_reported_as_passed(self):
+        self.round()
+        out = self.report(headRefOid="1" * 40)
+        self.assertIn("다시 검증해야", out)
+        self.assertNotIn("PR #12 병합", out)
+        self.assertNotIn("🟢", out)
+
+    def test_unknown_commit_is_not_offered_for_merge(self):
+        self.round()
+        with mock.patch.object(github, "pull_request", side_effect=HarnessError("연결 안 됨")):
+            out = self.ok("report", "sample")
+        self.assertIn("확인하지 못했습니다", out)
+        self.assertNotIn("PR #12 병합", out)
+
+    def test_merged_without_check(self):
+        self.round()
+        with self.info(state="MERGED", headRefOid="1" * 40, mergedAt="2027-01-05T00:00:00Z"):
+            tasks.done(self.store, "sample", "T1", self.runner)
+        out = self.report()
+        self.assertIn("사후 검증", out)
+        self.assertNotIn("🟢", out)
+        self.assertNotIn("| T1 |", out)
+
+    def test_failed_check_is_shown(self):
+        self.round(results={"S2": "fail"})
+        out = self.report()
+        self.assertIn("| T1 | S2 | fail |", out)
+        self.assertIn("🔴", out)
+
+    def test_accepted_skip_is_told(self):
+        self.round(results={"S2": "skip"})
+        decisions.answer(self.store, "sample", "D1", "받아들임", "accept_skip", self.runner)
+        self.assertIn("확인하지 못한 S2", self.report())
+
+    def test_text_cannot_break_the_page(self):
+        self.round(intent="고침\n\n## 정할 것\n```")
+        out = self.report()
+        self.assertEqual(out.count("\n## 정할 것"), 1)
+        self.assertNotIn("```", out)
 
     def test_empty_project(self):
         self.ok("project", "add", "other", "--repo", "o/other")
@@ -119,12 +200,14 @@ class ReportTest(VerifyCase):
     def test_big_change_needs_a_picture(self):
         self.files = [{"filename": "src/order/a.md", "additions": 400, "deletions": 0}]
         self.round()
-        self.assertIn("그림이 없습니다", self.ok("verify", "show", "sample", "T1"))
+        with self.info():
+            self.assertIn("그림이 없습니다", self.ok("verify", "show", "sample", "T1"))
+        self.assertIn("구조: 구조", self.report())
         self.fix_by_reject()
         self.verify()
         self.review(diagram=self.DIAGRAM)
         self.record()
-        self.assertIn("```mermaid\n" + self.DIAGRAM, self.ok("report", "sample"))
+        self.assertIn("```mermaid\n" + self.DIAGRAM, self.report())
 
     def fix_by_reject(self):
         did = decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
@@ -183,13 +266,48 @@ class CheckTest(VerifyCase):
             rows = checks.run(self.store, self.runner, "prs")
         self.assertIn("확인하지 못", rows[0]["text"])
 
+    def test_waiting_worker_is_not_told(self):
+        t = self.add(owned_paths=["y/"])
+        self.start("T2")
+        decisions.ask(self.store, "sample", QUESTION, "T2", self.runner)
+        self.runner.set_status(self.worker("T2")["handle"], "finished")
+        self.assertEqual(self.names("workers"), [])
+
+    def test_starting_worker(self):
+        self.verify()
+        def change(at):
+            with tasks.edit(self.store, "sample", "T1", "시험") as t:
+                t["runs"][-1].update(state="starting", started_at=at)
+        self.runner.set_status(self.worker()["handle"], "unknown")
+        change(tasks.now())
+        self.assertEqual(self.names("workers"), [])
+        change("2026-01-01T00:00:00+09:00")
+        self.assertEqual(self.names("workers"), ["workers"])
+
+    def test_broken_file_does_not_stop_the_rest(self):
+        self.round()
+        self.store.path("projects/sample/lessons").mkdir(parents=True, exist_ok=True)
+        self.store.path("projects/sample/lessons/L1.json").write_text("{", encoding="utf-8")
+        self.assertEqual(set(self.names(info={"state": "MERGED"})), {"state", "prs"})
+        self.store.path("projects/sample/tasks/T1.json").write_text("{", encoding="utf-8")
+        self.assertTrue({"state", "workers", "prs"} <= {r["check"] for r in checks.run(self.store, self.runner)})
+
+    def test_unreadable_github_answer(self):
+        with mock.patch.object(github, "gh", return_value="<html>"), self.assertRaises(HarnessError):
+            github.pull_request("o/r", 1)
+
+    def test_status_shows_worker_after_reject(self):
+        self.round()
+        did = decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        decisions.answer(self.store, "sample", did, "고쳐 주세요", "reject", self.runner)
+        with self.info():
+            self.assertIn("워커: ", self.ok("status"))
+
     def test_exit_code_and_unknown_name(self):
         self.verify()
         with self.info():
             self.assertEqual(self.cli("check", "run")[0], 0)
             self.runner.set_status(self.worker()["handle"], "failed")
             self.assertEqual(self.cli("check", "run", "workers")[0], 1)
-        before = config.workers()
-        self.assertEqual(before, config.workers())
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             self.cli("check", "run", "없는것")

@@ -4,7 +4,7 @@
   "kinds": [
     {"name": "판정 장치", "score": 100, "match": ["/.github/workflows/", "/.github/actions/", "CODEOWNERS", "/.githooks/", "/.husky/",
       "/harness/templates/", "harness/risk.json", "harness/risk.py", "harness/guard.py", "harness/verify.py",
-      "harness/github.py", "harness/tasks.py", "harness/decisions.py"]},
+      "harness/github.py", "harness/tasks.py", "harness/decisions.py", "harness/learn.py"]},
     {"name": "에이전트 규칙", "score": 70, "match": ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "SKILL.md", ".claude/", ".codex/",
       ".agents/", ".cursor/", ".cursorrules", ".windsurfrules", ".mcp.json", ".github/copilot-instructions.md", "/.github/instructions/"]},
     {"name": "민감한 코드", "score": 60, "match": [".env*", "*.pem", "*.p12", "*.keystore", "id_rsa*"], "words": ["auth", "authentication", "authorization", "oauth", "login", "jwt", "session",

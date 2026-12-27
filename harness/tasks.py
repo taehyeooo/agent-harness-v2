@@ -229,7 +229,7 @@ def find_run(task, run_id):
 
 def new_run(task, role, runner, agent, head=None):
     run = {"id": f"run-{len(task['runs']) + 1}", "role": role, "state": "starting", "machine": config.machine(),
-           "runner": runner.name, "agent": agent, "head": head}
+           "runner": runner.name, "agent": agent, "head": head, "started_at": now()}
     task["runs"].append(run)
     return run
 

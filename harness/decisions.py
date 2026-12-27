@@ -75,8 +75,8 @@ def create(store, slug, tx, data, tid):
 
 def picked(d, text):
     """답이 선택지 번호면 그 선택지."""
-    text = text.strip()
-    return d["options"][int(text) - 1] if re.fullmatch(r"[1-4]", text) and int(text) <= len(d["options"]) else None
+    m = re.fullmatch(r"([1-4])(?:\ufe0f?\u20e3|번|\.)?", text.strip())  # 1, 1️⃣, 1번
+    return d["options"][int(m[1]) - 1] if m and int(m[1]) <= len(d["options"]) else None
 
 
 def text_of(d):
@@ -129,7 +129,10 @@ def answer(store, slug, did, text, effect, runner):
             raise Refused(f"이미 답한 결정입니다: {did}")
         effect = effect or (picked(d, text) or {}).get("effect", "resume")
         if d["task"]:
-            check_effect(tasks._require(tx.read(tasks.rel(slug, d["task"])), d["task"]), effect)
+            task = tasks._require(tx.read(tasks.rel(slug, d["task"])), d["task"])
+            check_effect(task, effect)
+            if effect == "dismiss":  # 틀린 지적을 규칙으로 배우지 않게 한다
+                d["dismissed"] = task["verdict"]["review"]["file"]
         d.update(answer=text.strip(), effect=effect, answered_at=tasks.now())
         tx.write(rel(slug, did), d)
     if not d["task"] or effect == "cancel":

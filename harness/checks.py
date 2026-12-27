@@ -6,6 +6,11 @@ from harness import config, decisions, doctor, github, projects, tasks
 from harness.store import HarnessError
 
 WAIT = timedelta(days=1)
+STARTING = timedelta(minutes=10)
+
+
+def age(at):
+    return datetime.now().astimezone() - datetime.fromisoformat(at)
 
 
 def workers(store, runner):
@@ -15,6 +20,10 @@ def workers(store, runner):
         for run in t["runs"] if t["status"] not in tasks.CLOSED else []:
             if run["state"] in tasks.LIVE and run["machine"] == config.machine():
                 status = tasks.worker_status(slug, t["id"], run, runner)
+                if run["state"] == "starting" and status == "unknown" and age(run["started_at"]) < STARTING:
+                    continue  # 지금 띄우는 중이다
+                if t["status"] == "blocked" and status == "finished":
+                    continue  # 답을 기다리며 쉰다
                 if status in said:
                     yield f"{slug} {t['id']} {run['id']} 워커가 {said[status]}."
 
@@ -40,7 +49,7 @@ def prs(store, runner):
 def waiting(store, runner):
     """하루 넘게 답을 기다리는 결정."""
     for slug, d in decisions.all_decisions(store):
-        if d["answer"] is None and datetime.now().astimezone() - datetime.fromisoformat(d["asked_at"]) > WAIT:
+        if d["answer"] is None and age(d["asked_at"]) > WAIT:
             yield f"{slug} {d['id']} 하루 넘게 답을 기다립니다: {d['problem']}"
 
 
@@ -59,13 +68,26 @@ def state(store, runner):
     """상태 폴더와 실행 전 검사."""
     if trouble := store.trouble():
         yield trouble
+    for file in store.files("**/*.json"):
+        try:
+            store.read(file)
+        except HarnessError as e:
+            yield str(e)
     level, text = doctor.check_guard()
     if level != "ok":
         yield text
 
 
-CHECKS = {"workers": workers, "prs": prs, "decisions": waiting, "folders": folders, "state": state}
+CHECKS = {"state": state, "workers": workers, "prs": prs, "decisions": waiting, "folders": folders}
 
 
 def run(store, runner, name=None):
-    return [{"check": n, "text": text} for n, fn in CHECKS.items() if name in (None, n) for text in fn(store, runner)]
+    rows = []
+    for n, fn in CHECKS.items():
+        if name in (None, n):
+            try:
+                for text in fn(store, runner):
+                    rows.append({"check": n, "text": text})
+            except Exception as e:  # 하나가 고장 나도 나머지는 본다
+                rows.append({"check": n, "text": f"{n} 점검을 끝내지 못했습니다: {type(e).__name__}: {e}"})
+    return rows

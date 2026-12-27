@@ -257,7 +257,7 @@ def cmd_learn_list(a):
     for r in rows:
         print(f"{r['id']}  {r['status']}  {r['rule']}")
     for r in new:
-        print(f"초안 없음  {r['task']}  {learn.CAUSES[r['cause']]}: {r['evidence']}")
+        print(f"초안 없음  {r['source']}  {r['task']}  {learn.CAUSES[r['cause']]}: {r['evidence']}")
     if new:
         print(f"다음: 규칙으로 남길 것이 있으면 harness learn propose {a.slug} --file <규칙.json>")
     elif not rows:
@@ -319,8 +319,8 @@ def next_step(store, slug, t):
 
 
 def worker_label(slug, t):
-    run = t["runs"][-1] if t["runs"] else None
-    if t["status"] not in tasks.ACTIVE or not run or run["state"] not in tasks.LIVE:
+    run = next((r for r in reversed(t["runs"]) if r["state"] in tasks.LIVE), None)  # 되돌려 보내면 마지막 실행이 아닐 수 있다
+    if t["status"] not in tasks.ACTIVE or not run:
         return ""
     if run["machine"] != config.machine():
         return f"워커: {run['machine']}에서 실행"
