@@ -1,0 +1,9 @@
+#!/bin/sh
+# 커밋 메시지의 대시 남발과 괄호 풀이를 막는다.
+if python3 -c "import sys; sys.exit(sys.version_info < (3, 11))" >/dev/null 2>&1; then
+    exec python3 -m harness.writing "$1"
+elif python -c "import sys; sys.exit(sys.version_info < (3, 11))" >/dev/null 2>&1; then
+    exec python -m harness.writing "$1"
+fi
+echo "파이썬 3.11 이상이 없어 커밋 메시지를 검사할 수 없습니다." >&2
+exit 1
