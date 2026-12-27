@@ -132,7 +132,7 @@ def cmd_task_cancel(a):
 
 
 def cmd_task_clean(a):
-    notes = tasks.clean(config.open_store(), a.slug, a.id, get_runner())
+    notes = tasks.clean(config.open_store(), a.slug, a.id, get_runner(), a.gone)
     print_notes(notes)
     return int(bool(notes))
 
@@ -148,7 +148,7 @@ def cmd_task_retry(a):
 
 
 def cmd_task_done(a):
-    status, notes = tasks.done(config.open_store(), a.slug, a.id, get_runner())
+    status, notes = tasks.done(config.open_store(), a.slug, a.id, get_runner(), a.gone)
     print_notes(notes)
     print({"done": f"작업을 마쳤습니다: {a.id}", "merged_unverified": f"검증 없이 병합된 작업입니다: {a.id}. 사후 검증을 권합니다.",
            "verifying": f"판정 뒤 커밋이 바뀌어 다시 검증해야 합니다. 다음: harness verify start {a.slug} {a.id}"}[status])
@@ -161,7 +161,7 @@ def cmd_verify_start(a):
 
 def cmd_verify_record(a):
     store = config.open_store()
-    task, notes = verify.record(store, a.slug, a.id, get_runner())
+    task, notes = verify.record(store, a.slug, a.id, get_runner(), a.gone)
     print_notes(notes)
     print(verify.show(store, a.slug, a.id))
     print(f"\n다음: {next_step(store, a.slug, task)}")
@@ -307,11 +307,13 @@ def build_parser():
     p.add_argument("--pr", type=int, metavar="번호")
     p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
     task_command("retry", cmd_task_retry, "검증에서 나온 문제를 같은 워커에 보낸다")
-    task_command("done", cmd_task_done, "병합된 커밋을 확인하고 마무리한다")
+    p = task_command("done", cmd_task_done, "병합된 커밋을 확인하고 마무리한다")
+    p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
     p = task_command("cancel", cmd_task_cancel, "작업을 그만두고 정리한다")
     p.add_argument("--reason", required=True, metavar="이유")
     p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
-    task_command("clean", cmd_task_clean, "끝난 작업에 남은 작업 폴더를 정리한다")
+    p = task_command("clean", cmd_task_clean, "끝난 작업에 남은 작업 폴더를 정리한다")
+    p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
     task_command("resume", cmd_task_resume, "답을 받은 작업을 이어 간다")
 
     group = sub.add_parser("verify", help="다른 세션으로 검증한다").add_subparsers(dest="action", required=True, metavar="동작")
@@ -319,7 +321,8 @@ def build_parser():
     p.add_argument("--replace", action="store_true", help="하던 검증을 버리고 새로 시작한다")
     p.add_argument("--gone", action="store_true", help="예전 워커가 없다는 것을 직접 확인했다")
     p.add_argument("--agent", choices=tasks.AGENTS, help="검증할 에이전트")
-    task_command("record", cmd_verify_record, "검증 결과를 검사하고 판정한다")
+    p = task_command("record", cmd_verify_record, "검증 결과를 검사하고 판정한다")
+    p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
     task_command("show", cmd_verify_show, "검증 결과를 보여 준다")
 
     group = sub.add_parser("decision", help="사용자가 정할 일을 묻고 답을 기록한다").add_subparsers(dest="action", required=True, metavar="동작")
@@ -331,7 +334,7 @@ def build_parser():
     p.add_argument("slug", metavar="프로젝트")
     p.add_argument("id", metavar="결정")
     p.add_argument("--answer", required=True, metavar="답")
-    p.add_argument("--effect", default="resume", choices=decisions.EFFECTS, help="답이 작업에 주는 변화")
+    p.add_argument("--effect", choices=decisions.EFFECTS, help="답이 작업에 주는 변화. 없으면 고른 선택지의 것을 쓴다")
     p = command(group, "list", cmd_decision_list, "기다리는 결정을 보여 준다", True)
     p.add_argument("slug", nargs="?", metavar="프로젝트")
     p.add_argument("--all", action="store_true", help="답한 것도 보여 준다")

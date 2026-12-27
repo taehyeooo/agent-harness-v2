@@ -102,7 +102,7 @@ tests/
 projects/<slug>/
   project.json
   tasks/T1.json
-  reviews/T1-1.json
+  reviews/T1-run-2.json
   reports/T2-1.json
   lessons/L1.json
   decisions/D1.json
@@ -172,7 +172,7 @@ projects/<slug>/
   "no_scenario_reason": null,
   "fix_rounds": 0,
   "extra_rounds": 0,
-  "rejected_head": null,
+  "rejected": null,
   "request": null,
   "blocked_by": null,
   "verdict": null,
@@ -182,7 +182,7 @@ projects/<slug>/
 
 `kind`는 `change`와 `report` 둘이다. `report`는 구조 분석처럼 PR이 없는 작업이다. `pr`과 `head` 대신 `report_file`을 적고, 검증 워커가 보고서의 근거를 확인한다. 위험도는 매기지 않는다.
 
-`request`는 아직 워커에 전달하지 않은 답이나 수정 요청이다. 전달하기 전에는 완료를 기록할 수 없다.
+`request`는 아직 워커에 전달하지 않은 답이나 수정 요청이다. 전달하기 전에는 완료를 기록할 수 없다. `rejected`는 검증에서 떨어진 커밋이나 보고서다. 그대로 다시 낼 수 없다.
 
 ### 판정 verdict
 
@@ -195,7 +195,7 @@ projects/<slug>/
   "cause": "review",
   "head": "<판정한 커밋 40자리>",
   "risk": {"score": 60, "grade": "orange", "reasons": [[60, "민감한 코드: src/payment/pay.ts"]]},
-  "review": {"grade": "red", "file": "reviews/T1-1.json", "run": "run-2"},
+  "review": {"grade": "red", "file": "reviews/T1-run-2.json", "run": "run-2"},
   "actions_grade": null,
   "accepted_skips": [],
   "at": "2027-01-05T11:00:00+09:00"
@@ -229,12 +229,13 @@ projects/<slug>/
 }
 ```
 
-`effect`는 답이 작업에 주는 변화다.
+`effect`는 답이 작업에 주는 변화다. 선택지마다 `effect`를 적어 두면 번호로 답했을 때 그 값을 쓴다. 검증에서 떨어진 작업은 `resume`으로 풀 수 없다. 떨어진 결과를 다시 검증해 통과시키는 길을 막는다.
 
 | effect | 하는 일 |
 |---|---|
 | `resume` | 작업을 이어 간다 |
 | `extra_round` | 수정 기회를 한 번 더 준다 |
+| `dismiss` | 지적이 틀렸다고 보고, 떨어진 결과를 그대로 다시 검증하게 한다 |
 | `accept_skip` | 적힌 검사의 `skip`을 받아들이고 판정을 다시 낸다 |
 | `reject` | 통과한 작업을 다시 고치게 한다. 수정 횟수에 센다 |
 | `cancel` | 작업을 그만둔다 |
@@ -245,7 +246,7 @@ projects/<slug>/
 
 | 파일 | 내용 |
 |---|---|
-| `config.json` | 상태 폴더 경로, 기기 이름, 기본 에이전트, 프로젝트별 로컬 경로 |
+| `config.json` | 상태 폴더 경로, 기기 이름, 기본 에이전트, 검증 에이전트 `verify_agent`, 프로젝트별 로컬 경로 |
 | `workers.json` | 실행마다 프로젝트, 작업, 실행 번호, 역할, 작업 폴더, 실행기의 `handle` |
 
 `handle`은 그 기기에서만 쓸 수 있어 상태 폴더에 넣지 않는다. 다른 기기에서 시작한 실행은 보기만 한다.
@@ -333,13 +334,13 @@ projects/<slug>/
 | `task start <slug> <id> [--replace] [--gone]` | 한도와 겹침을 확인하고 워커를 띄운다 | 2 |
 | `task finish <slug> <id> --pr <번호>` | GitHub에서 PR head를 읽어 완료를 기록한다 | 2 |
 | `task cancel <slug> <id> --reason <이유> [--gone]` | 작업을 그만두고 정리한다 | 2 |
-| `task clean <slug> <id>` | 끝난 작업에 남은 작업 폴더를 정리한다 | 2 |
+| `task clean <slug> <id> [--gone]` | 끝난 작업에 남은 세션과 작업 폴더를 정리한다 | 2 |
 | `task resume <slug> <id>` | 답은 받았지만 자리가 없거나 전달에 실패한 작업을 이어 간다 | 2 |
-| `verify start <slug> <id> [--replace]` | 다른 세션으로 검증 워커를 띄운다 | 3 |
-| `verify record <slug> <id>` | 검증 워커의 작업 폴더에서 결과를 읽어 검사하고 판정한다 | 3 |
+| `verify start <slug> <id> [--replace] [--gone] [--agent]` | 다른 세션으로 검증 워커를 띄운다 | 3 |
+| `verify record <slug> <id> [--gone]` | 검증 워커의 작업 폴더에서 결과를 읽어 검사하고 판정한다 | 3 |
 | `verify show <slug> <id>` | 검증 결과를 보여 준다 | 3 |
 | `task retry <slug> <id>` | 지적을 같은 워커에 보낸다. 세 번 고쳤으면 보내지 않고 사용자 결정을 기다린다 | 3 |
-| `task done <slug> <id>` | 병합된 head를 판정 head와 비교하고 작업 폴더를 정리한다 | 3 |
+| `task done <slug> <id> [--gone]` | 병합된 head를 판정 head와 비교하고 작업 폴더를 정리한다 | 3 |
 | `risk <slug> <id>` | 점수와 이유를 보여 준다. 점수를 넣는 인수는 없다 | 4 |
 | `guard` | 훅이 부른다. 표준입력으로 도구 호출을 받는다 | 5 |
 | `guard install <레포>`, `guard uninstall <레포>`, `guard stats` | 훅을 넣고 빼고, 확인 창 횟수를 잰다 | 5 |
@@ -416,8 +417,11 @@ projects/<slug>/
 - `area`는 `correctness`, `tests`, `security`, `rules` 중 하나다.
 - 작업에 적힌 모든 `M`과 `S`에 답이 있어야 기록된다. 하나라도 빠지면 거절한다.
 - `run`은 그 작업에서 `verify start`가 만든 실행이어야 하고, 파일은 그 실행의 작업 폴더에서만 읽는다. 구현 워커가 번호만 바꿔 적어도 통과하지 못한다.
-- 파일 위치는 `.harness/review.json`이다. `guard install`이 레포의 `.git/info/exclude`에 넣어 git이 무시하게 한다. 기록이 끝나면 복사본만 상태 폴더에 남긴다.
+- 파일 위치는 `.harness/review.json`이다. 시작할 때 레포의 `.git/info/exclude`에 넣어 git이 무시하게 한다. 브랜치에 `.harness`가 커밋돼 있으면 구현 워커가 검증 결과를 대신 쓸 수 있으므로 거절한다. 기록이 끝나면 복사본만 상태 폴더에 남긴다.
 - `head`는 기록하는 순간의 GitHub PR head와 같아야 한다.
+- 검증 워커가 끝난 것을 확인한 뒤에만 기록한다. 모름이면 끝난 것으로 치지 않는다.
+- 보고서 작업은 검증을 시작할 때의 보고서와 지금 보고서가 같아야 한다.
+- 지시문의 예시 문구가 그대로 남은 결과는 거절한다.
 - `fail`이나 `high` 지적이 하나라도 있으면 검증 실패다.
 - `skip`은 통과가 아니다. 이유를 적고 `blocked`로 간다. 사용자가 `accept_skip`으로 답해야 통과한다. 수정 횟수에는 넣지 않는다.
 - 가능하면 구현과 다른 모델이 검증한다. 반드시 지킬 것은 다른 세션이다.

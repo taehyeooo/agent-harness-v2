@@ -37,7 +37,7 @@
 - `severity`는 `high`, `medium`, `low` 중 하나다. 실제로 잘못된 결과가 나오면 `high`다.
 - `area`는 `correctness`, `tests`, `security`, `rules` 중 하나다.
 
-## 참고 문서
+{{context}}## 참고 문서
 {{references}}
 
 {{common}}

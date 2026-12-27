@@ -1,11 +1,12 @@
 import json
+import shutil
 from pathlib import Path
 from unittest import mock
 
 from harness import config, decisions, github, tasks, verify
 from harness.store import HarnessError, Refused
 from tests.helpers import git
-from tests.test_tasks import TaskCase
+from tests.test_tasks import QUESTION, TaskCase
 
 
 class VerifyCase(TaskCase):
@@ -173,6 +174,66 @@ class VerifyRecordTest(VerifyCase):
         self.assertEqual((self.task()["status"], self.task()["verdict"]["grade"]), ("passed", "orange"))
 
 
+    def test_example_is_not_a_result(self):
+        self.verify()
+        w = self.worker()
+        text = (Path(w["path"]) / ".harness/brief.md").read_text(encoding="utf-8")
+        example = text.split("```json\n")[1].split("```")[0]
+        self.review()
+        (Path(w["path"]) / ".harness/review.json").write_text(example, encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            self.record()
+        self.review(intent=json.loads(example)["intent"])
+        with self.assertRaises(HarnessError):
+            self.record()
+
+    def test_only_finished_verifier_is_recorded(self):
+        self.verify()
+        self.review()
+        for status in ("unknown", "failed"):
+            self.runner.set_status(self.worker()["handle"], status)
+            with self.subTest(status), self.assertRaises(Refused):
+                self.record()
+        with self.info(), mock.patch.object(github, "pull_files", return_value=[], create=True):
+            verify.record(self.store, "sample", "T1", self.runner, gone=True)
+
+    def test_strange_types_are_format_errors(self):
+        self.verify()
+        for case in (dict(findings=[{**FINDING, "severity": ["high"]}]), dict(checks=[{"id": ["M1"], "result": "pass", "evidence": "x"}])):
+            self.review(**case)
+            with self.subTest(case), self.assertRaises(HarnessError):
+                self.record()
+
+
+class HarnessFolderTest(TaskCase):
+    def commit(self, make):
+        self.add()
+        self.start()
+        path = Path(self.worker()["path"])
+        shutil.rmtree(path / ".harness")
+        make(path / ".harness")
+        git(path, "add", "-f", ".harness")
+        return self.finish
+
+    def test_tracked_folder_is_refused(self):
+        def folder(p):
+            p.mkdir()
+            (p / "brief.md").write_text("x", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            self.commit(folder)()
+
+    def test_link_is_refused(self):
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        try:
+            (self.tmp / "try").symlink_to(shared, target_is_directory=True)
+        except OSError:
+            self.skipTest("링크를 만들 수 없는 기기")
+        with self.assertRaises(HarnessError):
+            self.commit(lambda p: p.symlink_to(shared, target_is_directory=True))()
+        self.assertEqual(list(shared.iterdir()), [])
+
+
 class FixLoopTest(VerifyCase):
     def fail(self):
         return self.round(results={"S2": "fail"}, findings=[FINDING])
@@ -245,10 +306,110 @@ class FixLoopTest(VerifyCase):
     def test_user_rejects_passed_task(self):
         self.round()
         did = decisions.ask(self.store, "sample", decisions.simple(
-            "병합할까", "검증 통과", "없음", [("병합", "합친다", "green"), ("다시", "고친다", "green")], "통과했다"), "T1")
+            "병합할까", "검증 통과", "없음", [("병합", "합친다", "green", "resume"), ("다시", "고친다", "green", "reject")], "통과했다"), "T1")
         decisions.answer(self.store, "sample", did, "이름을 바꿔 주세요", "reject", self.runner)
         sent = self.runner._load(config.workers()["sample/T1/run-1"]["handle"])["sent"][0]
         self.assertIn("이름을 바꿔 주세요", sent)
+
+
+    def test_stuck_task_cannot_go_around_the_fix(self):
+        for _ in range(3):
+            self.fail()
+            self.fix()
+        self.fail()
+        with self.assertRaises(HarnessError):
+            decisions.answer(self.store, "sample", "D1", "다시", "resume", self.runner)
+        self.ok("decision", "answer", "sample", "D1", "--answer", "1")  # 추천안의 효과를 그대로 쓴다
+        self.assertEqual((self.task()["status"], self.task()["extra_rounds"]), ("running", 1))
+        self.assertIn("방향을 바꿔", self.runner._load(self.worker("T1", "implement")["handle"])["sent"][-1])
+
+    def test_wrong_finding_can_be_dismissed(self):
+        self.fail()
+        tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.runner.set_status(self.worker("T1", "implement")["handle"], "finished")
+        did = decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        decisions.answer(self.store, "sample", did, "지적이 틀렸다", "dismiss", self.runner)
+        with self.info():
+            tasks.finish(self.store, "sample", "T1", self.runner, pr=12)
+        self.verify()
+        self.assertIn("지적이 틀렸다", (Path(self.worker()["path"]) / ".harness/brief.md").read_text(encoding="utf-8"))
+        self.review()
+        self.record()
+        self.assertEqual(self.task()["status"], "passed")
+
+    def test_findings_reach_worker_replaced_after_delivery(self):
+        self.fail()
+        tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.start(replace=True)
+        self.assertIn("중복", (Path(self.worker()["path"]) / ".harness/brief.md").read_text(encoding="utf-8"))
+
+    def test_answer_joins_waiting_fix(self):
+        self.fail()
+        did = decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        decisions.answer(self.store, "sample", did, "키 이름은 order-key", "resume", self.runner)
+        sent = self.runner._load(self.worker("T1", "implement")["handle"])["sent"][-1]
+        self.assertIn("중복", sent)
+        self.assertIn("order-key", sent)
+
+    def test_cancel_while_sending(self):
+        self.fail()
+        original = self.runner.send
+
+        def send(*a):
+            handle = original(*a)
+            tasks.cancel(self.store, "sample", "T1", self.runner, "그만", gone=True)
+            return handle
+        with mock.patch.object(self.runner, "send", send), self.assertRaises(Refused):
+            tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.assertNotIn("running", [r["state"] for r in self.task()["runs"]])
+        self.assertEqual([f for f in self.runner._dir().glob("*.json") if self.runner.status(f.stem) == "working"], [])
+        self.cli("task", "clean", "sample", "T1")
+        self.assertNotIn(None, [w.get("path") for w in config.workers().values()])
+
+
+class ReportFlowTest(TaskCase):
+    def write(self, text):
+        w = self.worker("T1", "implement")
+        (Path(w["path"]) / ".harness/report.md").write_text(text, encoding="utf-8")
+        self.runner.set_status(w["handle"], "finished")
+
+    def round(self, result):
+        verify.start(self.store, "sample", "T1", self.runner)
+        VerifyCase.review(self, results={"S2": result})
+        return verify.record(self.store, "sample", "T1", self.runner)
+
+    def setUp(self):
+        super().setUp()
+        self.add(kind="report", owned_paths=None)
+        self.start()
+        self.write("첫 보고서")
+        tasks.finish(self.store, "sample", "T1", self.runner)
+
+    def test_fix_and_pass(self):
+        self.round("fail")
+        tasks.deliver(self.store, "sample", "T1", self.runner)
+        sent = self.runner._load(self.worker("T1", "implement")["handle"])["sent"][-1]
+        self.assertIn("report.md", sent)
+        self.assertNotIn("PR", sent)
+        self.write("첫 보고서")
+        with self.assertRaises(Refused):
+            tasks.finish(self.store, "sample", "T1", self.runner)
+        self.write("고친 보고서")
+        tasks.finish(self.store, "sample", "T1", self.runner)
+        self.round("pass")
+        self.assertEqual(self.task()["status"], "passed")
+        self.assertEqual(tasks.done(self.store, "sample", "T1", self.runner), ("done", []))
+
+    def test_old_review_does_not_pass_new_report(self):
+        verify.start(self.store, "sample", "T1", self.runner)
+        VerifyCase.review(self)
+        did = decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        with self.assertRaises(HarnessError):  # 판정이 없으면 고칠 것도 없다
+            decisions.answer(self.store, "sample", did, "고치자", "extra_round", self.runner)
+        with tasks.edit(self.store, "sample", "T1", "시험") as t:
+            t.update(status="verifying", report_file="reports/T1-2.json")
+        with self.assertRaises(Refused):
+            verify.record(self.store, "sample", "T1", self.runner)
 
 
 class DoneTest(VerifyCase):
@@ -284,6 +445,23 @@ class DoneTest(VerifyCase):
     def test_merged_before_verdict_is_marked(self):
         self.done(state="MERGED")
         self.assertEqual(self.task()["status"], "merged_unverified")
+
+    def test_merged_while_asking_about_merge(self):
+        self.round()
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        self.done(state="MERGED")
+        self.assertEqual((self.task()["status"], self.task()["blocked_by"]), ("done", None))
+
+    def test_clean_does_not_remove_folder_of_living_session(self):
+        self.verify()
+        path = Path(self.worker()["path"])
+        with mock.patch.object(self.runner, "stop", return_value=False):
+            self.done(state="MERGED")
+            self.assertTrue(tasks.clean(self.store, "sample", "T1", self.runner))
+            self.assertTrue(path.exists())
+            self.assertEqual(tasks.clean(self.store, "sample", "T1", self.runner, gone=True), [])
+        self.assertFalse(path.exists())
+        self.assertNotIn("running", [r["state"] for r in self.task()["runs"]])
 
     def test_closed_pr(self):
         self.round()
