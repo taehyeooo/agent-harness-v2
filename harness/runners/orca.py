@@ -2,6 +2,7 @@
 import json
 import shutil
 import subprocess
+import time
 
 from harness.runners.base import Runner
 from harness.store import HarnessError
@@ -75,7 +76,14 @@ class OrcaRunner(Runner):
         return None
 
     def remove(self, repo, path):
-        self.call("worktree", "rm", "--worktree", f"path:{path}", "--delete-branch")
+        # 세션이 막 끝났으면 Orca가 아직 살아 있다고 볼 수 있다. 강제로 지우지 않고 조금 뒤 다시 한다.
+        for wait in (2, 5, None):
+            try:
+                return self.call("worktree", "rm", "--worktree", f"path:{path}", "--delete-branch")
+            except HarnessError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
 
 
 def _new_dispatch(receipt):

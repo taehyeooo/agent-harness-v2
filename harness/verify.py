@@ -1,0 +1,227 @@
+"""검증 워커 시작, 결과 검사, 판정."""
+import json
+from pathlib import Path
+
+from harness import brief, config, decisions, github, projects, tasks
+from harness.store import HarnessError, Refused, SCHEMA, read_json, run_git
+
+SEVERITIES = {"high": "red", "medium": "orange", "low": "green"}
+AREAS = ("correctness", "tests", "security", "rules")
+RESULTS = ("pass", "fail", "skip")
+GRADES = ("green", "orange", "red")
+MARKS = {"green": "🟢", "orange": "🟠", "red": "🔴"}
+
+
+def worst(*grades):
+    return max((g for g in grades if g), key=GRADES.index, default="green")
+
+
+def instructions(task, run):
+    example = {"schema": SCHEMA, "task": task["id"], "run": run["id"], "head": run["head"],
+               "intent": "이 작업이 하려는 일 두세 문장", "architecture": "구조가 어떻게 바뀌는지",
+               "checks": [{"id": i["id"], "result": "pass", "evidence": "실행한 것과 결과"}
+                          for i in task["measures"] + task["scenarios"]],
+               "findings": []}
+    target = f"커밋 `{run['head']}`" if run["head"] else "`.harness/report.md`에 있는 보고서"
+    return brief.fill("verify.md", title=task["title"], goal=task["goal"], target=target,
+                      constraints=brief.bullets(task["constraints"]),
+                      paths=", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음",
+                      measures=brief.measures(task), scenarios=brief.scenarios(task),
+                      references=brief.bullets(task["references"]),
+                      example=json.dumps(example, ensure_ascii=False, indent=2), common=brief.template(brief.COMMON))
+
+
+def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
+    if agent not in (None, *tasks.AGENTS):
+        raise HarnessError(f"agent는 {', '.join(tasks.AGENTS)} 중 하나입니다.")
+    project, repo, task = projects.get(store, slug), config.local_path(slug), tasks.get(store, slug, tid)
+    if task["status"] != "verifying":
+        raise Refused(f"검증할 작업이 아닙니다: {task['status']}")
+    old = tasks.last_run(task, "verify")
+    if old and old["state"] in tasks.LIVE:
+        if not replace:
+            raise Refused("이미 검증하고 있습니다. 새로 시작하려면 --replace를 붙이세요.")
+        tasks.stop_run(slug, tid, old, runner, gone)
+    head = None
+    if task["kind"] == "change":
+        info = github.pull_request(project["repo"], task["pr"])
+        tasks.check_pr(project, task, info)
+        head = info["headRefOid"]
+    with tasks.edit(store, slug, tid, "검증 시작") as task:
+        if task["status"] != "verifying" or tasks.last_run(task, "verify") != old:
+            raise Refused("그사이 작업 상태가 바뀌었습니다. 다시 확인하세요.")
+        if old and old["state"] in tasks.LIVE:
+            tasks.last_run(task, "verify")["state"] = "replaced"
+        task["head"] = head
+        run = tasks.new_run(task, "verify", runner, agent or config.verify_agent(), head)
+        tasks.log(task, f"검증 시작 {run['id']}")
+
+    def folder():
+        base = head
+        if head and not run_git(repo, "remote", "get-url", "origin", check=False).returncode:
+            run_git(repo, "fetch", "-q", "origin", task["branch"])
+        elif not head:
+            base = tasks.base_ref(repo, project["base_branch"])
+        name = f"{slug}-{tid.lower()}-{run['id']}"
+        return runner.prepare(repo, name, f"verify/{name}", base)
+    extra = {}
+    if task["report_file"]:
+        extra["report.md"] = store.read(f"projects/{slug}/{task['report_file']}")["text"]
+    try:
+        tasks.launch(slug, task, run, runner, instructions(task, run), folder, extra)
+    except Exception as e:
+        with tasks.edit(store, slug, tid, "검증 시작 실패") as task:
+            tasks.find_run(task, run["id"])["state"] = "failed"
+        raise HarnessError(f"검증 워커를 시작하지 못했습니다.\n{e}") from e
+    with tasks.edit(store, slug, tid, "검증 실행 중") as task:
+        tasks.find_run(task, run["id"])["state"] = "running"
+    return run["id"]
+
+
+def _text(value):
+    return isinstance(value, str) and value.strip()
+
+
+def check(data, task, run):
+    """형식과 대상을 검사한다. 이유를 알 수 있게 첫 문제에서 멈춘다."""
+    for key, expected in (("task", task["id"]), ("run", run["id"]), ("head", run["head"])):
+        if data.get(key) != expected:
+            raise HarnessError(f"검증 결과의 {key}가 이 검증과 다릅니다: {data.get(key)}")
+    if not _text(data.get("intent")) or not _text(data.get("architecture")):
+        raise HarnessError("intent와 architecture를 적어야 합니다.")
+    checks, need = data.get("checks"), [i["id"] for i in task["measures"] + task["scenarios"]]
+    if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+        raise HarnessError("checks는 목록이어야 합니다.")
+    if sorted(str(c.get("id")) for c in checks) != sorted(need):
+        raise HarnessError(f"모든 번호에 답이 하나씩 있어야 합니다: {', '.join(need)}")
+    for c in checks:
+        if c.get("result") not in RESULTS or not _text(c.get("evidence")):
+            raise HarnessError(f"{c['id']}의 result나 evidence가 잘못됐습니다.")
+    if not isinstance(data.get("findings"), list):
+        raise HarnessError("findings는 목록이어야 합니다.")
+    for n, f in enumerate(data["findings"], 1):
+        if (not isinstance(f, dict) or f.get("severity") not in SEVERITIES or f.get("area") not in AREAS
+                or not all(_text(f.get(k)) for k in ("location", "summary", "scenario"))):
+            raise HarnessError(f"findings {n}번째 항목의 형식이 잘못됐습니다.")
+    return data
+
+
+def grade_of(review):
+    failed = "red" if any(c["result"] == "fail" for c in review["checks"]) else None
+    return worst(failed, *(SEVERITIES[f["severity"]] for f in review["findings"]))
+
+
+def read_review(slug, task, run, runner):
+    tasks.check_machine(run)
+    w = config.workers().get(tasks.key(slug, task["id"], run))
+    if not w or not Path(w["path"]).is_dir():
+        raise Refused("검증 워커의 작업 폴더를 찾지 못했습니다. harness verify start --replace로 다시 시작하세요.")
+    if runner.status(w["handle"]) == "working":
+        raise Refused("검증 워커가 아직 일하고 있습니다.")
+    file = Path(w["path"]) / ".harness" / "review.json"
+    if file.is_symlink() or not (data := read_json(file)):
+        raise Refused("검증 결과가 없습니다. 워커가 .harness/review.json에 써야 합니다.")
+    if run_git(w["path"], "status", "--porcelain", "-uno").stdout.strip() or (
+            run["head"] and run_git(w["path"], "rev-parse", "HEAD").stdout.strip() != run["head"]):
+        raise Refused("검증 워커가 코드를 바꿨습니다. harness verify start --replace로 다시 시작하세요.")
+    return check(data, task, run)
+
+
+def record(store, slug, tid, runner):
+    project, task = projects.get(store, slug), tasks.get(store, slug, tid)
+    run = tasks.last_run(task, "verify")
+    if task["status"] != "verifying" or not run or run["state"] not in tasks.LIVE:
+        raise Refused("기록할 검증이 없습니다.")
+    review = read_review(slug, task, run, runner)
+    if task["kind"] == "change":
+        info = github.pull_request(project["repo"], task["pr"])
+        tasks.check_pr(project, task, info)
+        if info["headRefOid"] != run["head"]:
+            raise Refused("검증하는 동안 커밋이 바뀌었습니다. harness verify start --replace로 다시 시작하세요.")
+    with store.transaction(f"task: {slug} {tid} 검증 기록") as tx:
+        task = tasks._require(tx.read(tasks.rel(slug, tid)), tid)
+        if task["status"] != "verifying" or tasks.last_run(task, "verify")["id"] != run["id"]:
+            raise Refused("그사이 작업 상태가 바뀌었습니다. 다시 확인하세요.")
+        tasks.find_run(task, run["id"])["state"] = "finished"
+        file = f"reviews/{tid}-{run['id']}.json"
+        tx.write(f"projects/{slug}/{file}", {k: review[k] for k in ("schema", "task", "run", "head", "intent",
+                                                                    "architecture", "checks", "findings")})
+        judge(store, slug, tx, task, review, file)
+        tx.write(tasks.rel(slug, tid), task)
+    return task, tasks.clean_up(store, slug, task, runner, role="verify")
+
+
+def judge(store, slug, tx, task, review, file):
+    grade = grade_of(review)
+    task["verdict"] = {"schema": SCHEMA, "grade": grade, "cause": "review", "head": review["head"], "risk": None,
+                       "review": {"grade": grade, "file": file, "run": review["run"]}, "actions_grade": None,
+                       "accepted_skips": [], "at": tasks.now()}
+    skips = [c["id"] for c in review["checks"] if c["result"] == "skip"]
+    if grade == "red":
+        task["rejected_head"] = review["head"]
+        if tasks.fixes_left(task):
+            tasks.move(store, slug, task, "running", "검증 실패")
+            tasks.request_fix(task)
+        else:
+            stop_for_user(store, slug, tx, task, decisions.simple(
+                f"{task['id']} {task['title']}: {task['fix_rounds']}번 고쳐도 검증을 통과하지 못했다",
+                first_problem(review), "이 작업이 끝나지 않는다",
+                [("방향을 바꿔 한 번 더", "답에 적은 방향으로 고친다. effect는 extra_round", "orange"),
+                 ("그만두기", "작업을 닫고 목표를 나눠 다시 등록한다. effect는 cancel", "green")],
+                "남은 지적을 보고 방향을 정해 주면 이어서 할 수 있다"))
+    elif skips:
+        reasons = "; ".join(f"{c['id']}: {c['evidence']}" for c in review["checks"] if c["result"] == "skip")
+        stop_for_user(store, slug, tx, task, decisions.simple(
+            f"{task['id']} {task['title']}: 확인하지 못한 검사가 있다", reasons, "그 상황에서 되는지 모른다",
+            [("다시 검증", "확인할 수 있게 준비한 뒤 다시 검증한다. effect는 resume", "green"),
+             ("그대로 받아들이기", "확인하지 못한 채 통과시킨다. effect는 accept_skip", "orange")],
+            "확인하지 못한 것은 통과가 아니다"))
+    else:
+        tasks.move(store, slug, task, "passed", f"검증 통과 {MARKS[grade]}")
+
+
+def first_problem(review):
+    rows = [f["summary"] for f in review["findings"] if f["severity"] == "high"]
+    rows += [f"{c['id']}: {c['evidence']}" for c in review["checks"] if c["result"] == "fail"]
+    return rows[0]
+
+
+def stop_for_user(store, slug, tx, task, question):
+    did = decisions.create(store, slug, tx, question, task["id"])
+    before = task["status"]
+    tasks.move(store, slug, task, "blocked", f"사용자 결정 기다림 {did}")
+    task["blocked_by"] = {"decision": did, "from": before}
+
+
+def show(store, slug, tid):
+    """검증 결과를 사람이 읽게 쓴다."""
+    task = tasks.get(store, slug, tid)
+    v = task["verdict"]
+    if not v:
+        raise Refused(f"{tid}에는 판정이 없습니다.")
+    review = store.read(f"projects/{slug}/{v['review']['file']}")
+    parts = [f"## {MARKS[v['grade']]} {tid} {task['title']}", f"### 의도\n{review['intent']}", f"### 구조\n{review['architecture']}",
+             "### 확인한 것\n" + brief.table(("번호", "결과", "근거"), [(c["id"], c["result"], c["evidence"]) for c in review["checks"]])]
+    if review["findings"]:
+        parts.append("### 지적\n" + findings_table(review["findings"]))
+    parts.append(f"수정 {task['fix_rounds']}번 · 판정한 커밋 {(v['head'] or '없음')[:7]}")
+    return "\n\n".join(parts)
+
+
+def findings_table(findings):
+    return brief.table(("심각도", "위치", "문제", "상황"),
+                       [(f["severity"], f["location"], f["summary"], f["scenario"]) for f in findings])
+
+
+def problems_text(store, slug, task):
+    """수정 요청에 넣을 글. 사용자가 되돌려 보냈으면 그 답을 쓴다."""
+    parts = []
+    if task["fix_note"]:
+        parts.append(f"사용자의 답: {task['fix_note']}")
+    if task["verdict"]:
+        review = store.read(f"projects/{slug}/{task['verdict']['review']['file']}")
+        if failed := [(c["id"], c["evidence"]) for c in review["checks"] if c["result"] == "fail"]:
+            parts.append(brief.table(("번호", "실패한 근거"), failed))
+        if review["findings"]:
+            parts.append(findings_table(review["findings"]))
+    return "\n\n".join(parts) or "없음"

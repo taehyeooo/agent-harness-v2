@@ -55,15 +55,28 @@ def build(data):
     return data
 
 
+def simple(problem, cause, impact, options, reason):
+    """첫 선택지를 추천하는 짧은 결정. options는 (이름, 방법, 위험) 목록이다."""
+    rows = [{"title": t, "how": h, "cost": "추가 비용 없음", "risk": r, **({"why_not": reason} if n else {})}
+            for n, (t, h, r) in enumerate(options)]
+    return {"problem": problem, "cause": cause, "impact": impact, "options": rows, "recommended": 1, "reasons": [reason],
+            "after": "답대로 진행하고 결과를 보고한다", "undo": "쉬움. 다시 정할 수 있다"}
+
+
+def create(store, slug, tx, data, tid):
+    did = f"D{max([int(d['id'][1:]) for _, d in all_decisions(store, slug)], default=0) + 1}"
+    tx.write(rel(slug, did), {"schema": SCHEMA, "id": did, "task": tid, **build(data), "asked_at": tasks.now(),
+                              "answer": None, "effect": None, "answered_at": None})
+    return did
+
+
 def ask(store, slug, data, tid=None):
     data = build(data)
     with store.transaction(f"decision: {slug} 결정 요청") as tx:
         projects.require(tx.read(projects.rel(slug)), slug)
-        did = f"D{max([int(d['id'][1:]) for _, d in all_decisions(store, slug)], default=0) + 1}"
+        did = create(store, slug, tx, data, tid)
         if tid:
             block(store, slug, tx, tid, did)
-        tx.write(rel(slug, did), {"schema": SCHEMA, "id": did, "task": tid, **data, "asked_at": tasks.now(),
-                                  "answer": None, "effect": None, "answered_at": None})
     return did
 
 
@@ -104,8 +117,11 @@ def check_effect(task, effect):
     before = (task["blocked_by"] or {}).get("from")
     if effect == "reject" and before != "passed":
         raise HarnessError("reject는 통과한 작업에만 쓸 수 있습니다.")
-    if effect == "accept_skip" and before != "verifying":
-        raise HarnessError("accept_skip은 검증하던 작업에만 쓸 수 있습니다.")
+    v = task["verdict"]
+    if effect == "accept_skip" and (before != "verifying" or not v or v["grade"] == "red"):
+        raise HarnessError("accept_skip은 확인하지 못한 검사만 남은 작업에 쓸 수 있습니다.")
+    if effect == "extra_round" and v and v["grade"] != "red":
+        raise HarnessError("extra_round는 검증에서 떨어진 작업에 씁니다. 통과한 작업을 고치려면 reject를 쓰세요.")
 
 
 def resume(store, slug, tid):
@@ -118,17 +134,26 @@ def resume(store, slug, tid):
             raise Refused(f"아직 답이 없습니다: {d['id']}")
         if d["effect"] == "cancel":
             raise Refused("그만두기로 한 작업입니다. harness task cancel을 실행하세요.")
-        apply(store, slug, task, d["effect"])
+        apply(store, slug, tx, task, d)
         task["blocked_by"] = None
         tx.write(tasks.rel(slug, tid), task)
 
 
-def apply(store, slug, task, effect):
-    target = task["blocked_by"]["from"]
+def apply(store, slug, tx, task, d):
+    effect, target, verdict = d["effect"], task["blocked_by"]["from"], task["verdict"]
     if effect == "extra_round":
+        target = "running"
         task["extra_rounds"] += 1
-        target = "running"
+        if verdict:
+            tasks.request_fix(task, d["answer"])
     elif effect == "reject":
-        task["fix_rounds"] += 1
         target = "running"
-    tasks.move(store, slug, task, target, f"결정 {task['blocked_by']['decision']} 반영: {EFFECTS[effect]}")
+        if not tasks.fixes_left(task):
+            task["extra_rounds"] += 1
+        task["rejected_head"] = verdict["head"]
+        tasks.request_fix(task, d["answer"])
+    elif effect == "accept_skip":
+        target = "passed"
+        review = tx.read(f"projects/{slug}/{verdict['review']['file']}")
+        verdict["accepted_skips"] = [c["id"] for c in review["checks"] if c["result"] == "skip"]
+    tasks.move(store, slug, task, target, f"결정 {d['id']} 반영: {EFFECTS[effect]}")
