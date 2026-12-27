@@ -48,7 +48,7 @@ harness sync
 
 ```sh
 git config core.hooksPath .githooks
-python3 -m unittest discover -s tests
+python tests/run.py
 ```
 
 커밋 훅은 메시지의 대시 남발과 괄호 풀이를 막는다. CI는 Ubuntu와 Windows에서 테스트를 돌리고 PR 글도 검사한다.
