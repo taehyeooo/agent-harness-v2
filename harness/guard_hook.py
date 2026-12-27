@@ -13,16 +13,27 @@ from harness.store import HarnessError, Refused, read_json, run_git, write_text
 HELP = "검사가 고장 났다면 사용자가 터미널에서 harness guard uninstall <프로젝트>를 실행하면 꺼집니다."
 SETTINGS = ".claude/settings.local.json"
 TIMEOUT = 30
+CUT = 400
+NAMES = r"[\w-]{0,40}(?:token|secret|passw(?:or)?d|pass|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|cookie|authorization)[\w-]{0,40}"
+VALUE = r"(?:'[^']*'?|\"[^\"]*\"?|[^\s'\"]+)"
 MASKS = [
-    (re.compile(r"(?i)(bearer|basic|token)(\s+)[^\s'\"]+"), r"\1\2***"),
-    (re.compile(r"(?i)([\w-]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)[\w-]*)(\s*[=:]\s*|\s+)([^\s'\"]+|'[^']*'|\"[^\"]*\")"), r"\1\2***"),
-    (re.compile(r"(://[^/\s:@]*):[^@\s/]+@"), r"\1:***@"),
+    (re.compile(r"(?i)\b(cookie|authorization)(\s*:\s*)[^'\"]+"), r"\1\2***"),
+    (re.compile(r"(?i)\b(bearer|basic)(\s+)[^\s'\"]+"), r"\1\2***"),
+    (re.compile(rf"(?i)(?<![\w-])({NAMES})(['\"]?\s*[=:]\s*){VALUE}"), r"\1\2***"),
+    (re.compile(rf"(?i)(?<!\S)(--?{NAMES})(\s+){VALUE}"), r"\1\2***"),
+    (re.compile(r"([?&](?:key|sig|code|auth)=)[^&\s'\"]+"), r"\1***"),
+    (re.compile(rf"(?<!\S)(-u|--user|-a|--body|-p)(\s+|=){VALUE}"), r"\1\2***"),
+    (re.compile(r"(?<!\S)-p\S+"), "-p***"),
+    (re.compile(r"(://[^/\s:@]{0,80}):[^@\s/]+@"), r"\1:***@"),
     (re.compile(r"\b(gh[pousr]_|github_pat_|sk-|pk_live_|sk_live_|xox[a-z]-|AKIA|AIza)[\w-]+"), r"***"),
-    (re.compile(r"\b(?=[\w+/-]*\d)(?=[\w+/-]*[A-Za-z])[\w+/-]{48,}={0,2}"), "***"),
+    (re.compile(r"[\w+/-]{48,}={0,2}"), "***"),
 ]
 
 
 def mask(text):
+    """비밀값으로 보이는 것을 가린다. 앞부분만 보고, 잘린 끝 단어는 버린다."""
+    if len(text) > CUT:
+        text = re.sub(r"\S*$", "", text[:CUT])
     for pattern, to in MASKS:
         text = pattern.sub(to, text)
     return text
@@ -51,14 +62,31 @@ def branch(path):
         return None
 
 
+def git_root(path):
+    try:
+        return run_git(path, "rev-parse", "--show-toplevel", check=False).stdout.strip() or None
+    except (HarnessError, OSError):
+        return None
+
+
+def is_branch(path, name):
+    try:
+        return any(not run_git(path, "rev-parse", "-q", "--verify", f"refs/{kind}/{name}", check=False).returncode for kind in ("heads", "remotes/origin"))
+    except (HarnessError, OSError):
+        return False
+
+
 def context(data):
     """(판정에 쓸 사정, 프로젝트 이름)"""
     cwd = data.get("cwd") or os.getcwd()
-    worker, slug = who(os.environ.get("CLAUDE_PROJECT_DIR") or cwd)
+    start = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+    worker, slug = who(start)
     state = config.load()["state_dir"]
     project = (state and slug and read_json(Path(state) / projects.rel(slug))) or projects.DEFAULTS
-    closed = [p for d in filter(None, (config.config_dir(), state)) for p in {Path(d).as_posix(), Path(d).resolve().as_posix()}]
+    hooks = [Path(d) / SETTINGS for d in (start, config.load()["local_paths"].get(slug)) if d and slug and enabled(slug)]
+    closed = [p for d in filter(None, (config.config_dir(), state, *hooks)) for p in {Path(d).as_posix(), Path(d).resolve().as_posix()}]
     return guard.Context(worker=worker, cwd=Path(cwd).as_posix(), home=Path.home().as_posix(), closed=closed, branch=branch,
+                         root=git_root, is_branch=is_branch,
                          protected={"main", "master", project["base_branch"]}, deploy=project["deploy_commands"],
                          paid=project["paid_commands"]), slug
 
@@ -68,13 +96,13 @@ def record(row):
     try:
         d = config.config_dir() / "log"
         d.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(row, ensure_ascii=False) + "\n"
+        line = json.dumps(row, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
         fd = os.open(d / f"guard-{row['at'][:7]}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, line.encode())
+            os.write(fd, line)
         finally:
             os.close(fd)
-    except OSError:
+    except Exception:  # 기록 때문에 허용한 명령이 막히지 않게 한다
         pass
 
 
@@ -115,18 +143,21 @@ def run(stream, codex=False):
     try:
         data = json.loads(stream.read().decode("utf-8"))
         tool, given = data["tool_name"], data["tool_input"]
-        if not isinstance(tool, str) or not isinstance(given, dict) or (tool == "Bash" and not isinstance(given.get("command"), str)):
+        if not isinstance(tool, str) or not isinstance(given, dict) or (tool in ("Bash", "PowerShell") and not isinstance(given.get("command"), str)):
             raise ValueError("입력 형식이 다릅니다.")
         ctx, slug = context(data)
         verdict, rule, reason = guard.decide(tool, given, ctx)
         result = answer(verdict, reason, codex)
+        text = str(given.get("command") or given.get("file_path") or given.get("path") or "")
+        if verdict == "allow" and given.get("command"):
+            text = guard.outline(text)  # 허용한 명령은 이름만 남긴다
+        row = {"at": at, "who": "worker" if ctx.worker else "manager", "project": slug, "tool": tool, "verdict": verdict, "rule": rule,
+               "text": mask(text)[:120]}
     except Exception as e:
         record({"at": at, "verdict": "error", "rule": None, "text": type(e).__name__})
         print(f"[하네스] 실행 전 검사가 실패해 막았습니다: {type(e).__name__}: {e}\n{HELP}", file=sys.stderr)
         return 2
-    text = given.get("command") or given.get("file_path") or given.get("path") or ""
-    record({"at": at, "who": "worker" if ctx.worker else "manager", "project": slug, "tool": tool, "verdict": verdict, "rule": rule,
-            "text": mask(str(text))[:120]})
+    record(row)
     if result:
         print(json.dumps(result, ensure_ascii=False))
     return 0
@@ -167,12 +198,12 @@ def _ours(entry):
 
 def write_hook(folder, exe):
     """폴더의 로컬 설정에 훅을 넣는다. exe가 없으면 뺀다."""
-    file = Path(folder) / SETTINGS
+    file = (Path(folder) / SETTINGS).resolve()  # 심볼릭 링크면 가리키는 파일을 고친다
     data = _load(file)
     if run_git(folder, "ls-files", "--", SETTINGS).stdout.strip():
         raise Refused(f"{SETTINGS}가 git에 들어 있어 고치지 않았습니다. 개인 경로가 올라갈 수 있습니다.")
-    hooks = data.get("hooks", {})
-    entries = [e for e in hooks.get("PreToolUse", []) if not _ours(e)]
+    hooks = data.get("hooks") or {}
+    entries = [e for e in hooks.get("PreToolUse") or [] if not _ours(e)]
     if exe:
         entries.append({"matcher": "*", "hooks": [{"type": "command", "command": exe, "args": ["guard"], "timeout": TIMEOUT, "onFailure": "block"}]})
         ignore(folder)
@@ -206,13 +237,33 @@ def install(slug):
     return overlaps(folder)
 
 
+def folders(slug):
+    """이 기기에서 훅이 있어야 할 폴더. 원본 레포와 워커의 작업 폴더다."""
+    paths = [config.load()["local_paths"].get(slug), *(w.get("path") for k, w in config.workers().items() if k.startswith(f"{slug}/"))]
+    return [p for p in dict.fromkeys(paths) if p and Path(p).is_dir()]
+
+
 def uninstall(slug):
+    """한 폴더에서 실패해도 나머지에서는 뺀다. 빼지 못한 까닭을 돌려준다."""
     with config.edit() as c:
         c["guard_projects"] = [s for s in c.get("guard_projects", []) if s != slug]
-    folders = [config.local_path(slug), *(w["path"] for k, w in config.workers().items() if k.startswith(f"{slug}/") and w.get("path"))]
-    for folder in folders:
-        if Path(folder).is_dir():
+    failed = []
+    for folder in folders(slug):
+        try:
             write_hook(folder, None)
+        except (HarnessError, OSError) as e:
+            failed.append(f"{folder}: {e}")
+    return failed
+
+
+def missing(slug):
+    """켜 두었는데 훅이 없는 폴더."""
+    def has(folder):
+        try:
+            return any(_ours(e) for e in (_load(Path(folder) / SETTINGS).get("hooks") or {}).get("PreToolUse") or [])
+        except HarnessError:
+            return False
+    return [f for f in folders(slug) if not has(f)]
 
 
 def prepare(slug, folder):
@@ -231,9 +282,9 @@ def overlaps(folder):
             notes.append(str(e))
             continue
         for kind, text in (("ask", "묻는"), ("deny", "막는")):
-            if rules := data.get("permissions", {}).get(kind):
+            if rules := (data.get("permissions") or {}).get(kind):
                 notes.append(f"{file.name}에 {text} 규칙이 있어 훅보다 먼저 적용됩니다: {', '.join(rules)}")
-        for e in data.get("hooks", {}).get("PreToolUse", []):
+        for e in (data.get("hooks") or {}).get("PreToolUse") or []:
             if not _ours(e):
                 notes += [f"{file.name}에 다른 실행 전 훅이 있습니다: {h.get('command')}" for h in e.get("hooks", [])]
     return notes

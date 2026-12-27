@@ -28,6 +28,14 @@ def _check(fields):
         fields["sensitive_paths"] = [clean_path(p) for p in fields["sensitive_paths"]]
     if not REPO.fullmatch(fields.get("repo", "o/r")):
         raise HarnessError("레포는 owner/name 모양으로 적습니다.")
+    _check_commands(fields)
+
+
+def _check_commands(fields):
+    from harness import guard
+    for text in [*fields.get("deploy_commands", []), *fields.get("paid_commands", [])]:
+        if len(guard.registered(text)) != 1:
+            raise HarnessError(f"배포와 유료 명령은 하나씩 적습니다. 여러 명령을 이으면 견줄 수 없습니다: {text}")
 
 
 def add(store, slug, **fields):

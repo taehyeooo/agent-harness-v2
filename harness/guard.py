@@ -6,14 +6,18 @@ import posixpath
 import re
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from pathlib import PurePosixPath
 
-from harness.shell import parse
+from harness.shell import ASSIGN, CURRENT, QUOTED, SHELLS, UNKNOWN, Command, expand, parse
 
 SECRET_FILES = (".env", ".env.*", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "*.pem", "*.p12", "*.pfx", "*.key", "*.keystore",
                 ".netrc", ".git-credentials", "credentials.json", "service-account*.json")
 SAFE_FILES = ("*.example", "*.sample", "*.template", "*.dist", "*.defaults", "*.pub")
 SECRET_PATHS = ("*/.aws/credentials", "*/.config/gh/hosts.yml", "*/.docker/config.json", "*/.codex/auth.json", "*/.claude/.credentials.json")
-SECRET_NAME = re.compile(r"(^|_)(TOKEN|SECRETS?|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|KEY|PAT)($|_)", re.I)
+SECRET_NAME = re.compile(r"(^|_)(TOKEN|SECRETS?|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|PAT)($|_)"
+                         r"(?!(COUNTS?|LIMIT|LEN|LENGTH|NAME|FILE|PATH|DIR|TYPE|URL|TTL|SIZE|USAGE|USED|BUDGET|EXPIR\w*)$)", re.I)
+KEY_NAME = re.compile(r"(^|_)KEY$")  # 소문자 key는 반복문의 변수로 흔하다
+SAMPLES = (".env", ".env.local", "id_rsa", "id_ed25519", "server.pem", "server.key")
 READERS = {"cat", "less", "more", "head", "tail", "bat", "strings", "xxd", "od", "hexdump", "base64", "cut", "sort", "uniq", "nl", "tac", "rev", "paste",
            "diff", "column", "fold", "pbcopy", "open", "vim", "nano", "view"}
 SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk", "jq", "yq"}
@@ -21,14 +25,41 @@ TEXT = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "c
 WRITERS = {"rm", "mv", "cp", "tee", "touch", "truncate", "ln", "mkdir", "rmdir", "install", "rsync", "dd", "chmod", "chown", "unlink"}
 BYPASS = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
           "--dangerously-bypass-hook-trust", "--yolo"}
+GIT_SHOW = {"show", "diff", "log", "blame", "cat-file", "annotate"}
 GIT_READ = {"log", "show", "status", "diff", "ls-files", "rev-parse", "rev-list", "cat-file", "blame", "grep", "remote", "fetch"}
 HARNESS_READ = {"status", "doctor", "risk", "report", "--version", "--help", "-h"}
 HARNESS_READ_PAIRS = {("task", "brief"), ("verify", "show"), ("decision", "list"), ("decision", "show"), ("project", "list"),
                       ("guard", "stats"), ("learn", "list")}
 RUNNERS = {"npx", "bunx", "pnpx"}
-DEPLOY = ("vercel promote", "vercel rollback", "vercel alias", "netlify deploy --prod", "firebase deploy", "fly deploy", "flyctl deploy", "railway up",
+RUNNER_PAIRS = {("pnpm", "dlx"), ("yarn", "dlx"), ("npm", "exec"), ("npm", "x"), ("pnpm", "exec"), ("yarn", "exec"), ("bun", "x")}
+GREP_VALUES = {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-j", "-M", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--glob",
+               "--iglob", "--type", "--max-count", "--regexp", "--file", "--context", "--after-context", "--before-context"}
+SEARCH_VALUES = {"sed": {"-e", "-f"}, "awk": {"-F", "-v", "-f"}, "gawk": {"-F", "-v", "-f"}, "jq": {"-f", "--indent"}, "yq": set()}
+SSH_VALUES = {f"-{c}" for c in "bcDEeFIiJLlmOopQRSWw"}
+DOCKER_VALUES = {"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index"}
+VALUES = {  # 다음 단어를 값으로 받는 옵션
+    "git": {"-C", "-c", "--git-dir", "--work-tree"},
+    "kubectl": {"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-s", "--server"},
+    "helm": {"-n", "--namespace", "--kube-context", "--kubeconfig"},
+    "aws": {"--profile", "--region", "--output", "--endpoint-url", "--query"},
+    "supabase": {"--workdir", "--profile", "--network-id"},
+    "npm": {"--prefix", "-w", "--workspace", "-C"},
+    "pnpm": {"--filter", "-F", "-C", "--dir"},
+    "yarn": {"--cwd"},
+    "bun": {"--cwd", "--filter"},
+    "vercel": {"--cwd", "-S", "--scope", "-t", "--token", "-T", "--team", "-A", "--local-config", "-Q", "--global-config", "--target", "-e", "--env", "-b",
+               "--build-env", "-m", "--meta"},
+    "gcloud": {"--project", "--account", "--region", "--configuration"},
+    "fly": {"-a", "--app", "-c", "--config"},
+    "flyctl": {"-a", "--app", "-c", "--config"},
+    "firebase": {"-P", "--project"},
+    "wrangler": {"-c", "--config", "-e", "--env", "--cwd"},
+    "gh": {"-R", "--repo"},
+    "docker": {"-c", "--context", "-H", "--host"},
+}
+DEPLOY = ("vercel promote", "vercel rollback", "vercel alias set", "netlify deploy --prod", "firebase deploy", "fly deploy", "flyctl deploy", "railway up",
           "eas submit", "npm publish", "pnpm publish", "yarn publish", "yarn npm publish", "bun publish", "cargo publish", "twine upload", "uv publish",
-          "poetry publish", "gh release create", "kubectl apply", "kubectl delete", "kubectl rollout", "kubectl set", "kubectl scale", "helm install",
+          "poetry publish", "gh release create", "kubectl apply", "kubectl delete", "kubectl rollout restart", "kubectl rollout undo", "kubectl set", "kubectl scale", "helm install",
           "helm upgrade", "helm uninstall", "helm rollback", "terraform apply", "terraform destroy", "pulumi up", "pulumi destroy", "wrangler deploy",
           "wrangler publish", "serverless deploy", "sls deploy", "cdk deploy", "sam deploy", "gcloud app deploy", "gcloud run deploy",
           "gcloud functions deploy", "aws s3 sync", "aws lambda update-function-code", "aws ecs update-service", "aws cloudformation deploy",
@@ -36,6 +67,7 @@ DEPLOY = ("vercel promote", "vercel rollback", "vercel alias", "netlify deploy -
 PAID = ("vercel domains buy", "vercel buy", "supabase projects create", "supabase branches create", "aws ec2 run-instances", "aws rds create-db-instance",
         "gcloud compute instances create", "gcloud sql instances create", "fly machine run", "fly volumes create", "fly postgres create",
         "railway add", "heroku addons:create", "doctl compute droplet create")
+TOOLS = {c.split()[0] for c in DEPLOY + PAID} | {"vercel"}
 MCP_DENY = re.compile(r"merge_pull_request|enable_pull_request_auto_merge")
 MCP_DEPLOY = re.compile(r"__(deploy|publish_to_prod|promote|rollback)(_|$)|apply_migration|merge_branch|deploy_edge_function")
 MCP_PAID = re.compile(r"__(create_project|restore_project|create_branch_paid|buy|purchase|checkout|upgrade_plan|confirm_cost)(_|$)")
@@ -45,7 +77,7 @@ REASONS = {
     "bypass": "승인이나 검사를 건너뛰는 옵션이라 막았습니다. 옵션을 빼고, 검사가 실패하면 원인을 고치세요.",
     "protected-push": "보호 브랜치를 바꾸는 push라 막았습니다. 작업 브랜치에 올리고 PR을 만드세요.",
     "merge": "병합은 사용자가 합니다.",
-    "harness-files": "하네스 설정과 상태는 harness 명령으로만 바꿉니다.",
+    "harness-files": "하네스 설정과 상태, 검사가 들어 있는 설정 파일은 harness 명령으로만 바꿉니다. 다른 설정이면 사용자에게 부탁하세요.",
     "uninstall": "검사를 끄는 것은 사용자가 터미널에서 직접 합니다.",
     "worker-harness": "워커는 하네스 상태를 바꾸지 않습니다. 결과를 보고하고 끝내면 매니저가 기록합니다.",
     "deploy": "운영 배포로 보입니다.",
@@ -62,32 +94,107 @@ class Context:
     protected: set = field(default_factory=lambda: {"main", "master"})
     closed: list = field(default_factory=list)  # 직접 쓰면 안 되는 폴더
     branch: object = lambda path: None          # 폴더의 현재 브랜치
+    root: object = lambda path: None            # 폴더가 든 레포의 최상위
+    is_branch: object = lambda path, name: "/" in name
     deploy: list = field(default_factory=list)
     paid: list = field(default_factory=list)
 
 
+def secret_name(name):
+    return bool(SECRET_NAME.search(name) or KEY_NAME.search(name))
+
+
 def secret_file(path):
     path = path.replace("\\", "/")
+    if m := re.search(r"\{([^{}]*,[^{}]*)\}", path):  # .env{,.local}
+        return any(secret_file(path[:m.start()] + part + path[m.end():]) for part in m[1].split(","))
     name = path.rsplit("/", 1)[-1]
     if any(fnmatchcase(name, p) for p in SAFE_FILES):
         return False
+    if re.search(r"[*?\[]", name) and len(re.sub(r"[*?\[\]]", "", name)) > 2 and any(fnmatchcase(s, name) for s in SAMPLES):
+        return True
     return any(fnmatchcase(name, p) for p in SECRET_FILES) or any(fnmatchcase("/" + path, p) for p in SECRET_PATHS)
 
 
-def starts(words, text):
-    want = text.split()
-    return words[:len(want)] == want
+def split_values(args, takes):
+    """(위치 인수, 옵션의 값). takes에 든 옵션은 다음 단어를 값으로 받는다. grep -rnA 3처럼 묶은 것도 본다."""
+    plain, values, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            plain += args[i:]
+            break
+        if not a.startswith("-") or a == "-":
+            plain.append(a)
+        elif a in takes or (re.fullmatch(r"-[a-zA-Z]{2,}", a) and "-" + a[-1] in takes):
+            values.append((a, args[i] if i < len(args) else ""))
+            i += 1
+        elif "=" in a:
+            values.append(tuple(a.split("=", 1)))
+    return plain, values
+
+
+def positional(words):
+    """옵션을 뺀 명령. kubectl -n prod apply는 kubectl apply가 된다."""
+    return [words[0], *split_values(words[1:], VALUES.get(words[0], ()))[0]] if words else []
+
+
+def through_runner(words):
+    """npx, pnpm exec, yarn <도구>처럼 다른 도구를 부르는 앞부분을 벗긴다."""
+    if not words:
+        return words
+    name, rest = words[0], None
+    if name in RUNNERS:
+        rest = words[1:]
+    elif name in ("pnpm", "yarn", "npm", "bun"):
+        plain = positional(words)[1:]
+        if plain[:1] and (name, plain[0]) in RUNNER_PAIRS:
+            rest = words[words.index(plain[0]) + 1:]
+        elif plain[:1] and name != "npm" and plain[0] in TOOLS:
+            rest = words[words.index(plain[0]):]
+    while rest and rest[0].startswith("-"):
+        rest = rest[2 if rest[0] in ("-p", "--package") else 1:]
+    return [re.sub(r"(?<=.)@[^/]*$", "", rest[0]), *rest[1:]] if rest else words
+
+
+def matches(words, want):
+    """words가 want로 시작하는 명령인지. 앞에 낀 옵션은 건너뛰고, 스크립트는 파일 이름으로 견준다."""
+    if not words or not want:
+        return False
+    if words[0] in SHELLS and len(words) > 1 and not words[1].startswith("-"):
+        words = words[1:]
+    if want[0] in SHELLS and len(want) > 1:
+        want = want[1:]
+    if "/" in want[0]:
+        words, want = [words[0].rsplit("/", 1)[-1], *words[1:]], [want[0].rsplit("/", 1)[-1], *want[1:]]
+    if words[:len(want)] == want:
+        return True
+    plain = positional(want)
+    return positional(words)[:len(plain)] == plain and all(w in words for w in want if w.startswith("-"))
+
+
+def registered(text):
+    """프로젝트에 적은 배포나 유료 명령을 견줄 수 있는 모양으로 바꾼다."""
+    return [through_runner(c.words) for c in parse(text) if c.words and c.name not in ("cd", "echo", "export", "set", "source", ".", "true")]
 
 
 class Scan:
-    """한 도구 호출을 앞에서부터 읽는다. cd와 브랜치 바꾸기를 따라간다."""
+    """한 도구 호출을 앞에서부터 읽는다. cd, 변수, 브랜치 바꾸기를 따라간다."""
 
     def __init__(self, ctx):
-        self.ctx, self.cwd, self.switched = ctx, ctx.cwd, {}
+        self.ctx, self.cwd, self.switched, self.vars, self.found = ctx, ctx.cwd, {}, {}, []
+
+    def value(self, text):
+        """같은 명령 안에서 정한 변수를 채운다. 모르는 변수는 모르는 값으로 바꾼다."""
+        return re.sub(r"\$(?:\{(\w+)[^}]*\}|(\w+))", lambda m: self.vars.get(m[1] or m[2], UNKNOWN), text)
 
     def path(self, text, base=None):
-        text = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", lambda m: self.ctx.home, text)
-        text = text.replace("\\", "/")
+        text = self.value(re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", lambda m: self.ctx.home, text)).replace("\\", "/")
+        if text == "-" or UNKNOWN in text:
+            return base or self.cwd  # 모르면 있던 자리로 본다
+        if re.match(r"/[A-Za-z]/", text) and re.match(r"[A-Za-z]:/", self.ctx.home):  # Git Bash의 /c/
+            text = f"{text[1]}:{text[2:]}"
         if re.match(r"[A-Za-z]:/", text):  # Windows의 절대 경로
             return posixpath.normpath(text)
         return posixpath.normpath(posixpath.join(base or self.cwd, text))
@@ -96,21 +203,30 @@ class Scan:
         p = self.path(text, base).casefold()
         return any(p == c.casefold() or p.startswith(c.casefold().rstrip("/") + "/") for c in self.ctx.closed)
 
+    def branch(self, folder):
+        """이 명령 안에서 옮겨 간 브랜치. 없으면 실제 브랜치."""
+        root = self.ctx.root(folder)
+        for p in (folder, *map(str, PurePosixPath(folder).parents)):
+            if p in self.switched:
+                return self.switched[p]
+            if p == root:
+                break
+        return self.ctx.branch(folder)
+
     def rules(self, cmd):
         """이 명령에 걸린 규칙 이름."""
-        words, name = cmd.words, cmd.name
-        if any(secret_file(p) for p in cmd.reads) and name not in ("source", "."):
+        for e in cmd.env if not cmd.words else [w for w in cmd.words[1:] if ASSIGN.match(w)] if cmd.name in ("export", "local", "readonly") else []:
+            k, v = e.split("=", 1)
+            self.vars[k.rstrip("+")] = self.value(v)
+        if any(secret_file(p) for p in cmd.reads) and cmd.name not in ("source", "."):
             yield "secret"
         if any(self.closed(p) for p in cmd.writes):
             yield "harness-files"
-        if not words:
+        if not cmd.words:
             return
-        if name in RUNNERS or words[:2] in (["pnpm", "dlx"], ["yarn", "dlx"], ["npm", "exec"]):
-            rest = [w for w in words[1 if name in RUNNERS else 2:] if w not in ("-y", "--yes", "--")]
-            words = [re.sub(r"(?<=.)@[^/]*$", "", rest[0]), *rest[1:]] if rest else words
-            name = words[0]
-        args = words[1:]
-        if self.secret(name, args):
+        words = through_runner(cmd.words)
+        name, args = words[0].rsplit("/", 1)[-1], words[1:]
+        if self.secret(name, args + (self.found if cmd.piped else [])):
             yield "secret"
         if name not in TEXT and (BYPASS & {a.split("=")[0] for a in args} or "--permission-mode=bypassPermissions" in args
                                  or ("--permission-mode" in args and "bypassPermissions" in args)):
@@ -129,28 +245,73 @@ class Scan:
             yield from self.harness(args[2:])
         elif name == "cd" and args:
             self.cwd = self.path(args[-1])
+        elif name == "find":
+            yield from self.find(args)
+        elif name in ("ssh", "docker", "kubectl"):
+            yield from self.remote(name, args)
         yield from self.money(name, [name, *args], words)
+
+    def find(self, args):
+        """-exec 뒤의 명령. {} 자리에는 찾는 이름을 넣어 본다."""
+        self.found = [b for a, b in zip(args, args[1:]) if a in ("-name", "-iname", "-path")]
+        for i, a in enumerate(args):
+            if a in ("-exec", "-execdir", "-ok"):
+                inner = []
+                for w in args[i + 1:]:
+                    if w in (";", "+"):
+                        break
+                    inner += self.found if w == "{}" else [w]
+                for c in expand([Command(inner)]):
+                    yield from self.rules(c)
+
+    def remote(self, name, args):
+        """다른 기기나 컨테이너에서 도는 명령. 폴더와 브랜치 규칙은 이 기기의 것이라 보지 않는다."""
+        if name == "ssh":
+            host = next((i for i, a in enumerate(args) if not a.startswith("-") and (not i or args[i - 1] not in SSH_VALUES)), len(args))
+            inner = parse(" ".join(args[host + 1:]).replace(QUOTED, "$"), 1)
+        else:
+            if "exec" not in args:
+                return
+            rest = args[args.index("exec") + 1:]
+            if "--" in rest:
+                rest = rest[rest.index("--") + 1:]
+            else:
+                while rest and rest[0].startswith("-"):
+                    rest = rest[2 if rest[0] in DOCKER_VALUES else 1:]
+                rest = rest[1:]
+            inner = expand([Command(rest)], 1)
+        for c in inner:
+            yield from (r for r in Scan(self.ctx).rules(c) if r in ("secret", "deploy", "paid"))
+            if name == "ssh" and c.words:
+                script = c.words[1] if c.name in SHELLS and len(c.words) > 1 else c.words[0]
+                if (c.name == "systemctl" and {"start", "stop", "restart", "reload"} & set(c.words)
+                        or c.words[0].startswith("docker") and "compose" in " ".join(c.words[:2]) and {"up", "down", "restart"} & set(c.words)
+                        or "deploy" in script.rsplit("/", 1)[-1]):
+                    yield "deploy"
 
     def secret(self, name, args):
         if name == "printenv":
-            return not args or any(SECRET_NAME.search(a) for a in args)
+            return not args or any(secret_name(a) for a in args)
         if name == "env":
             return True  # 뒤에 명령이 있으면 이미 벗겨졌다
         if (name == "export" and "-p" in args) or (name in ("set", "export") and not args):
             return True
         if name in ("declare", "typeset") and re.fullmatch(r"-[px]*", "".join(args) or "-"):
             return True
-        if name in ("echo", "printf") and any(SECRET_NAME.search(v) for a in args for v in re.findall(r"\$\{?([A-Za-z_]\w*)", a)):
+        if name in ("echo", "printf") and any(secret_name(v) for a in args for v in re.findall(r"\$(?!\{\w+:?\+)\{?([A-Za-z_]\w*)", a)):
             return True
         if name in READERS:
             if name == "open" and "-R" in args:  # Finder에서 위치만 보여 준다
                 return False
             return any(secret_file(a) for a in args)
         if name in SEARCHERS:
-            quiet = any(re.fullmatch(r"-[a-zA-Z]*[qcl][a-zA-Z]*|--(quiet|count|files-with-matches)", a) for a in args)
-            files = [a for a in args if not a.startswith("-")]
-            given = any(a in ("-e", "-f") or a.startswith("--regexp") for a in args)
-            return not (quiet and name not in ("sed", "awk", "gawk", "jq", "yq")) and any(secret_file(a) for a in files[0 if given else 1:])
+            edits = name in ("sed", "awk", "gawk", "jq", "yq")
+            if not edits and any(re.fullmatch(r"-[a-zA-Z]*[qcl][a-zA-Z]*|--(quiet|count|files-with-matches)", a) for a in args):
+                return False
+            plain, values = split_values(args, SEARCH_VALUES.get(name, GREP_VALUES))
+            given = any(o[-1] in "ef" and not o.startswith("--") or o in ("--regexp", "--file") for o, _ in values)
+            globs = [v for o, v in values if o in ("-g", "--glob", "--iglob", "--include") and not v.startswith("!")]
+            return any(secret_file(a) for a in plain[0 if given else 1:] + globs)
         return False
 
     def git(self, args):
@@ -168,12 +329,25 @@ class Scan:
         sub, args = args[0], args[1:]
         if self.closed(folder) and sub not in GIT_READ:
             yield "harness-files"
+        if sub in GIT_SHOW and not {"--stat", "--name-only", "--name-status"} & set(args) and (sub != "log" or {"-p", "--patch"} & set(args)):
+            if any(secret_file(a.split(":", 1)[-1]) for a in args if not a.startswith(("-", ":!", ":^", ":("))):
+                yield "secret"
         if "--no-verify" in options(args, "mFCct") or (sub == "commit" and any("n" in o for o in shorts(args, "mFCctS"))):
             yield "bypass"
         if sub in ("switch", "checkout"):
             names = [a for a in args if not a.startswith("-")]
-            if names and (sub == "switch" or names[0] in self.ctx.protected or {"-b", "-B"} & set(args)) and "--" not in args:
-                self.switched[folder] = names[0]
+            tracks = {"-t", "--track"} & set(args) and len(names) == 1
+            if tracks:
+                names = [names[0].split("/", 1)[-1]]
+            moves = sub == "switch" or tracks or {"-b", "-B"} & set(args) or len(names) == 1 and (
+                names[0] in self.ctx.protected or self.ctx.is_branch(folder, names[0]))
+            if names and moves and "--" not in args:
+                self.switched[folder] = self.value(names[0])
+        if sub == "worktree" and args[:1] == ["add"]:
+            plain, values = split_values(args[1:], {"-b", "-B", "--reason"})
+            made = next((v for o, v in values if o in ("-b", "-B")), None) or (plain[1] if len(plain) > 1 else None)
+            if plain:
+                self.switched[self.path(plain[0], folder)] = made or posixpath.basename(plain[0])
         if sub == "push" and self.protected_push(args, folder):
             yield "protected-push"
         if sub == "push" and any(a in ("heroku", "production", "dokku") for a in args[:3]):
@@ -195,11 +369,13 @@ class Scan:
             return False
         if {"--mirror", "--all", "--branches"} & flags:
             return True
-        current = self.switched.get(folder) or self.ctx.branch(folder)
+        if "--tags" in flags and not names[1:]:
+            return False  # 태그만 올린다
+        current = self.branch(folder)
         targets = []
         for ref in names[1:] or [current or ""]:
-            ref = ref.lstrip("+").rsplit(":", 1)[-1]
-            targets.append(re.sub(r"^refs/heads/", "", current or "" if ref in ("HEAD", "@") else ref))
+            ref = re.sub(r"^refs/heads/", "", self.value(ref).lstrip("+").rsplit(":", 1)[-1])
+            targets.append(current or "" if ref in ("HEAD", "@", CURRENT, UNKNOWN) else ref)
         return any(t in self.ctx.protected for t in targets)
 
     def gh(self, args):
@@ -218,6 +394,8 @@ class Scan:
             i += 1
         if plain[:2] == ["auth", "token"] or (plain[:2] == ["auth", "status"] and {"-t", "--show-token"} & set(args)):
             yield "secret"
+        if plain[:2] == ["pr", "checkout"]:
+            self.switched[self.cwd] = "(PR)"
         if plain[:2] == ["pr", "merge"]:
             yield "merge"
         if plain[:2] == ["workflow", "run"] and re.search(r"deploy|release|publish|prod", " ".join(plain[2:]), re.I):
@@ -240,12 +418,16 @@ class Scan:
 
     def money(self, name, words, original):
         """운영 배포와 유료 서비스."""
-        for rule, own, known in (("deploy", self.ctx.deploy, DEPLOY), ("paid", self.ctx.paid, PAID)):
-            if any(starts(original, c) or starts(words, c) for c in own) or any(starts(words, c) for c in known):
-                yield rule
         args = words[1:]
-        plain = [a for a in args if not a.startswith("-")]
-        if name == "vercel" and {"--prod", "--production", "--target=production"} & set(args):
+        if {"--dry-run", "--dryrun", "--help", "-h"} & set(args) or any(re.match(r"--dry-run=(?!none)", a) for a in args) or (name == "make" and "-n" in args):
+            return
+        plain = positional(words)[1:]
+        for rule, own, known in (("deploy", self.ctx.deploy, DEPLOY), ("paid", self.ctx.paid, PAID)):
+            if any(matches(w, want) for text in own for want in registered(text) for w in (original, words)) or any(matches(words, c.split()) for c in known):
+                if not (name == "aws" and plain[:2] == ["s3", "sync"] and not plain[-1].startswith(("s3://", UNKNOWN, "$"))):
+                    yield rule
+        prod = {"--prod", "--production", "--target=production"} & set(args) or ("--target", "production") in zip(args, args[1:])
+        if name == "vercel" and prod and plain[:1] not in [[c] for c in ("logs", "ls", "list", "inspect", "env", "build", "pull", "link", "domains")]:
             yield "deploy"
         if name == "eas" and plain[:1] == ["update"] and re.search(r"(--branch|--channel)[ =]prod", " ".join(args)):
             yield "deploy"
@@ -254,8 +436,6 @@ class Scan:
             if re.search(r"(^|[:_-])deploy($|[:_-])", script[0]):
                 yield "deploy"
         if name == "make" and any(re.search(r"(^|-)deploy($|-)", a) for a in plain):
-            yield "deploy"
-        if name == "ssh" and re.search(r"systemctl\s+(re)?(start|stop|load)|deploy|docker\s+compose\s+(up|down|restart)|kubectl", " ".join(args)):
             yield "deploy"
         if name in ("scp", "rsync") and plain and re.match(r"[^/\s]+:", plain[-1]):
             yield "deploy"
@@ -301,12 +481,14 @@ def options(args, takes_value):
 
 def find(tool, data, ctx):
     """걸린 규칙 이름들."""
-    if tool == "Bash":
+    if isinstance(data.get("command"), str) and not tool.startswith("mcp__"):  # Bash, PowerShell, Monitor
         scan = Scan(ctx)
         return [r for cmd in parse(data["command"]) for r in scan.rules(cmd)]
     file = data.get("file_path") or data.get("notebook_path") or data.get("path") or ""
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         return ["harness-files"] if file and Scan(ctx).closed(file) else []
+    if tool == "Grep" and data.get("output_mode") == "content" and secret_file(str(data.get("glob") or "")):
+        return ["secret"]
     if tool in ("Read", "Grep"):
         return ["secret"] if file and secret_file(file) else []
     if tool.startswith("mcp__"):
@@ -327,3 +509,13 @@ def decide(tool, data, ctx):
     if ctx.worker:
         return "deny", rule, REASONS[rule] + " 워커는 실행하지 않습니다. 매니저에게 결정 요청을 올려 달라고 보고하고 멈추세요."
     return "ask", rule, REASONS[rule] + " 실행해도 되는지 확인해 주세요."
+
+
+def outline(command):
+    """기록에 남길 명령의 뼈대. 인수에는 비밀값이 있을 수 있어 이름만 남긴다."""
+    parts = []
+    for c in parse(command):
+        if c.words:
+            words = positional([c.name, *c.words[1:]])[:2 if c.name in VALUES or c.name in ("harness", "orca") else 1]
+            parts.append(" ".join(w if re.fullmatch(r"[\w.@:-]{1,30}", w) else "?" for w in words))
+    return "; ".join(parts)
