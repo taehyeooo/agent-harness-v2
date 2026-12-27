@@ -138,9 +138,9 @@ def check_effect(task, effect):
     if effect == "reject" and before != "passed":
         raise HarnessError("reject는 통과한 작업에만 쓸 수 있습니다.")
     v = task["verdict"]
-    if effect == "accept_skip" and (before != "verifying" or not v or v["grade"] == "red"):
+    if effect == "accept_skip" and (before != "verifying" or not v or v["review"]["grade"] == "red"):
         raise HarnessError("accept_skip은 확인하지 못한 검사만 남은 작업에 쓸 수 있습니다.")
-    if effect == "extra_round" and v and v["grade"] != "red":
+    if effect == "extra_round" and v and v["review"]["grade"] != "red":
         raise HarnessError("extra_round는 검증에서 떨어진 작업에 씁니다. 통과한 작업을 고치려면 reject를 쓰세요.")
 
 

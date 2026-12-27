@@ -1,0 +1,149 @@
+import contextlib
+import io
+import json
+import unittest
+from unittest import mock
+
+from harness import github, risk, verify
+from harness.store import HarnessError
+from tests.test_verify import FINDING, VerifyCase
+
+
+def f(name, add=1, delete=0, **more):
+    return {"filename": name, "additions": add, "deletions": delete, "status": "modified", **more}
+
+
+class ScoreTest(unittest.TestCase):
+    def kind(self, name, sensitive=()):
+        return risk.score([f(name)], sensitive)["reasons"][0][1].split(":")[0]
+
+    def test_kinds(self):
+        table = {
+            "판정 장치": [".github/workflows/ci.yml", ".github/CODEOWNERS", ".githooks/commit-msg", "harness/risk.json"],
+            "에이전트 규칙": ["CLAUDE.md", "app/AGENTS.md", ".claude/settings.json", "docs/CLAUDE.md"],
+            "민감한 코드": ["src/auth/login.ts", "src/payment/pay.ts", "db/migrations/001.sql", "supabase/migrations/1.sql",
+                       "deploy/run.sh", "src/main/java/PaymentService.java", ".env.example"],
+            "설정과 의존성": ["package.json", "Dockerfile", "app/build.gradle", "requirements.txt", "tsconfig.json"],
+            "일반 코드": ["src/order.ts", "a.py", "docs/build.js", "src/author.ts", "src/latest.py", "templates/.github/workflows/ci.yml"],
+            "문서와 테스트": ["README.md", "docs/a.md", "tests/auth/test_login.py", "src/pay.test.ts", "img/a.png"],
+        }
+        for kind, names in table.items():
+            for name in names:
+                with self.subTest(name):
+                    self.assertEqual(self.kind(name), kind)
+
+    def test_grades(self):
+        for name, grade in (("README.md", "green"), ("a.py", "orange"), ("src/auth/a.py", "orange"), ("CLAUDE.md", "red")):
+            with self.subTest(name):
+                self.assertEqual(risk.score([f(name)])["grade"], grade)
+
+    def test_worst_file_decides(self):
+        r = risk.score([f("README.md"), f("a.py"), f("CLAUDE.md")])
+        self.assertEqual((r["score"], r["grade"]), (70, "red"))
+
+    def test_extras(self):
+        self.assertEqual(risk.score([f("a.py", 300)])["score"], 25)
+        self.assertEqual(risk.score([f("a.py", 301)])["score"], 35)
+        self.assertEqual(risk.score([f(f"{i}.py") for i in range(16)])["score"], 35)
+        self.assertEqual(risk.score([f("tests/test_a.py", 0, 11)])["score"], 20)
+        self.assertEqual(risk.score([f("src/auth/a.py", 301)])["grade"], "red")
+
+    def test_lock_file_lines_do_not_count(self):
+        self.assertEqual(risk.score([f("package-lock.json", 9000), f("package.json")])["score"], 45)
+
+    def test_capped_at_100(self):
+        self.assertEqual(risk.score([f(".github/workflows/a.yml", 999)])["score"], 100)
+
+    def test_renamed_file_uses_worse_name(self):
+        self.assertEqual(risk.score([f("old.txt", previous_filename="CLAUDE.md", status="renamed")])["grade"], "red")
+
+    def test_project_paths_only_add(self):
+        self.assertEqual(self.kind("src/order/a.ts", ["src/order/"]), "민감한 코드")
+        self.assertEqual(self.kind("src/order/a.test.ts", ["src/order/"]), "민감한 코드")
+        self.assertEqual(self.kind("CLAUDE.md", ["CLAUDE.md"]), "에이전트 규칙")
+
+    def test_empty_change(self):
+        with self.assertRaises(HarnessError):
+            risk.score([])
+
+    def test_outside(self):
+        files = [f("src/order/a.ts"), f("src/other.ts"), f("x.ts", previous_filename="y.ts")]
+        self.assertEqual(risk.outside(files, ["src/order/"]), ["src/other.ts", "x.ts", "y.ts"])
+        self.assertEqual(risk.outside(files, ["."]), [])
+
+    def test_label(self):
+        self.assertEqual(risk.label_grade([{"name": "bug"}]), None)
+        self.assertEqual(risk.label_grade([{"name": "risk:low"}, {"name": "risk:high"}]), "red")
+        self.assertEqual(risk.label_grade([{"name": "risk:unknown"}]), "red")
+
+
+class FilesTest(unittest.TestCase):
+    def test_reads_all_pages(self):
+        pages = {1: [f(f"{i}") for i in range(100)], 2: [f("last")]}
+        with mock.patch.object(github, "gh", side_effect=lambda *a: json.dumps(pages[int(a[-1].rsplit("=", 1)[1])])):
+            self.assertEqual(len(github.pull_files("o/r", 3)), 101)
+
+    def test_too_many_files_is_an_error(self):
+        with mock.patch.object(github, "gh", return_value=json.dumps([f("a")] * 100)), self.assertRaises(HarnessError):
+            github.pull_files("o/r", 3)
+
+
+class VerdictTest(VerifyCase):
+    def judge(self, files, labels=(), **review):
+        self.files = files
+        self.verify()
+        self.review(**review)
+        self.record(info={"labels": [{"name": n} for n in labels]})
+        return self.task()
+
+    def test_risk_joins_verdict(self):
+        t = self.judge([f("CLAUDE.md")])
+        v = t["verdict"]
+        self.assertEqual((t["status"], v["grade"], v["cause"], v["risk"]["score"], v["review"]["grade"]),
+                         ("passed", "red", "risk", 70, "green"))
+        self.assertEqual(t["fix_rounds"], 0)
+
+    def test_review_failure_is_the_cause(self):
+        t = self.judge([f("CLAUDE.md")], findings=[FINDING])
+        self.assertEqual((t["status"], t["verdict"]["cause"]), ("running", "review"))
+
+    def test_outside_paths_are_orange(self):
+        v = self.judge([f("docs/a.md")])["verdict"]
+        self.assertEqual((v["grade"], v["cause"], v["outside"]), ("orange", "outside", ["docs/a.md"]))
+
+    def test_actions_grade_wins_when_higher(self):
+        v = self.judge([f("src/order/a.md")], labels=["risk:high"])["verdict"]
+        self.assertEqual((v["grade"], v["cause"], v["actions_grade"]), ("red", "actions", "red"))
+
+    def test_lower_actions_grade_is_ignored(self):
+        self.assertEqual(self.judge([f("src/order/a.ts")], labels=["risk:low"])["verdict"]["grade"], "orange")
+
+    def test_no_way_to_give_a_score(self):
+        with self.assertRaises(HarnessError):
+            self.add(score=5)
+        self.verify()
+        self.review(score=1, grade="green", risk={"score": 0})
+        self.files = [f("CLAUDE.md")]
+        self.record()
+        self.assertEqual(self.task()["verdict"]["grade"], "red")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.cli("risk", "sample", "T1", "--score", "5")
+
+    def test_report_has_no_risk(self):
+        self.assertIsNone(risk.judge(None, {"kind": "report"}, None, None))
+
+    def test_risk_command_shows_reasons_and_stale_verdict(self):
+        self.judge([f("CLAUDE.md")])
+        with self.info(), mock.patch.object(github, "pull_files", return_value=[f("CLAUDE.md")]):
+            out = self.ok("risk", "sample", "T1")
+        for part in ("70", "에이전트 규칙", "🔴"):
+            self.assertIn(part, out)
+        self.assertNotIn("무효", out)
+        with self.info(headRefOid="1" * 40), mock.patch.object(github, "pull_files", return_value=[f("CLAUDE.md")]):
+            self.assertIn("무효", self.ok("risk", "sample", "T1"))
+            self.assertIn("무효", self.ok("verify", "show", "sample", "T1"))
+
+    def test_show_works_without_network(self):
+        self.judge([f("CLAUDE.md")])
+        with mock.patch.object(github, "pull_request", side_effect=HarnessError("연결 안 됨")):
+            self.assertIn("확인하지 못했습니다", self.ok("verify", "show", "sample", "T1"))

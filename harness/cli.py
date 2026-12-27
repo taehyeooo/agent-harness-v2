@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from harness import __version__, brief, config, decisions, doctor, projects, runners, tasks, verify
+from harness import __version__, brief, config, decisions, doctor, projects, runners, risk, tasks, verify
 from harness.store import HarnessError, Refused, Store
 
 MARKS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌"}
@@ -168,7 +168,23 @@ def cmd_verify_record(a):
 
 
 def cmd_verify_show(a):
-    print(verify.show(config.open_store(), a.slug, a.id))
+    store = config.open_store()
+    print(verify.show(store, a.slug, a.id))
+    if note := verify.freshness(projects.get(store, a.slug), tasks.get(store, a.slug, a.id)):
+        print(note)
+
+
+def cmd_risk(a):
+    store = config.open_store()
+    project, task = projects.get(store, a.slug), tasks.get(store, a.slug, a.id)
+    if not task["pr"]:
+        raise Refused("PR이 있는 작업만 위험도를 계산합니다.")
+    found = risk.judge(project, task, *risk.look(project, task))
+    if a.json:
+        return print_json(found)
+    print(risk.text(found))
+    if note := verify.freshness(project, task):
+        print(note)
 
 
 def cmd_decision_ask(a):
@@ -321,6 +337,10 @@ def build_parser():
     p.add_argument("--agent", choices=tasks.AGENTS, help="검증할 에이전트")
     task_command("record", cmd_verify_record, "검증 결과를 검사하고 판정한다")
     task_command("show", cmd_verify_show, "검증 결과를 보여 준다")
+
+    p = command(sub, "risk", cmd_risk, "바뀐 파일로 위험 점수를 계산해 보여 준다", True)
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("id", metavar="작업")
 
     group = sub.add_parser("decision", help="사용자가 정할 일을 묻고 답을 기록한다").add_subparsers(dest="action", required=True, metavar="동작")
     p = command(group, "ask", cmd_decision_ask, "결정을 요청한다. 작업을 적으면 그 작업을 막는다")

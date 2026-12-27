@@ -2,18 +2,13 @@
 import json
 from pathlib import Path
 
-from harness import brief, config, decisions, github, projects, tasks
+from harness import brief, config, decisions, github, projects, risk, tasks
+from harness.risk import MARKS, worst
 from harness.store import HarnessError, Refused, SCHEMA, read_json, run_git
 
 SEVERITIES = {"high": "red", "medium": "orange", "low": "green"}
 AREAS = ("correctness", "tests", "security", "rules")
 RESULTS = ("pass", "fail", "skip")
-GRADES = ("green", "orange", "red")
-MARKS = {"green": "🟢", "orange": "🟠", "red": "🔴"}
-
-
-def worst(*grades):
-    return max((g for g in grades if g), key=GRADES.index, default="green")
 
 
 def instructions(task, run):
@@ -125,12 +120,13 @@ def record(store, slug, tid, runner):
     run = tasks.last_run(task, "verify")
     if task["status"] != "verifying" or not run or run["state"] not in tasks.LIVE:
         raise Refused("기록할 검증이 없습니다.")
-    review = read_review(slug, task, run, runner)
+    review, found = read_review(slug, task, run, runner), None
     if task["kind"] == "change":
-        info = github.pull_request(project["repo"], task["pr"])
+        files, info = risk.look(project, task)
         tasks.check_pr(project, task, info)
         if info["headRefOid"] != run["head"]:
             raise Refused("검증하는 동안 커밋이 바뀌었습니다. harness verify start --replace로 다시 시작하세요.")
+        found = risk.judge(project, task, files, info)
     with store.transaction(f"task: {slug} {tid} 검증 기록") as tx:
         task = tasks._require(tx.read(tasks.rel(slug, tid)), tid)
         if task["status"] != "verifying" or tasks.last_run(task, "verify")["id"] != run["id"]:
@@ -139,18 +135,22 @@ def record(store, slug, tid, runner):
         file = f"reviews/{tid}-{run['id']}.json"
         tx.write(f"projects/{slug}/{file}", {k: review[k] for k in ("schema", "task", "run", "head", "intent",
                                                                     "architecture", "checks", "findings")})
-        judge(store, slug, tx, task, review, file)
+        judge(store, slug, tx, task, review, file, found)
         tx.write(tasks.rel(slug, tid), task)
     return task, tasks.clean_up(store, slug, task, runner, role="verify")
 
 
-def judge(store, slug, tx, task, review, file):
-    grade = grade_of(review)
-    task["verdict"] = {"schema": SCHEMA, "grade": grade, "cause": "review", "head": review["head"], "risk": None,
-                       "review": {"grade": grade, "file": file, "run": review["run"]}, "actions_grade": None,
+def judge(store, slug, tx, task, review, file, found):
+    """검증이 떨어지면 고치게 하고, 위험 점수만 높으면 통과시키되 사용자가 보고 정하게 한다."""
+    found = found or {"risk": None, "outside": [], "actions_grade": None}
+    grades = {"review": grade_of(review), "risk": found["risk"] and found["risk"]["grade"],
+              "actions": found["actions_grade"], "outside": "orange" if found["outside"] else None}
+    grade = worst(*grades.values())
+    task["verdict"] = {"schema": SCHEMA, "grade": grade, "cause": next(k for k, g in grades.items() if g == grade),
+                       "head": review["head"], **found, "review": {"grade": grades["review"], "file": file, "run": review["run"]},
                        "accepted_skips": [], "at": tasks.now()}
     skips = [c["id"] for c in review["checks"] if c["result"] == "skip"]
-    if grade == "red":
+    if grades["review"] == "red":
         task["rejected_head"] = review["head"]
         if tasks.fixes_left(task):
             tasks.move(store, slug, task, "running", "검증 실패")
@@ -171,6 +171,19 @@ def judge(store, slug, tx, task, review, file):
             "확인하지 못한 것은 통과가 아니다"))
     else:
         tasks.move(store, slug, task, "passed", f"검증 통과 {MARKS[grade]}")
+
+
+def freshness(project, task):
+    """판정이 지금 PR에도 맞는지 알려 주는 한 줄. 맞으면 None."""
+    if not task["pr"] or not task["verdict"] or task["status"] in tasks.CLOSED:
+        return None
+    try:
+        head = github.pull_request(project["repo"], task["pr"])["headRefOid"]
+    except HarnessError:
+        return "지금 PR의 커밋을 확인하지 못했습니다. 판정이 아직 맞는지 모릅니다."
+    if head != task["verdict"]["head"]:
+        return "⚠️  판정 뒤 커밋이 바뀌어 이 판정은 무효입니다. 다시 검증해야 합니다."
+    return None
 
 
 def first_problem(review):
@@ -197,6 +210,8 @@ def show(store, slug, tid):
              "### 확인한 것\n" + brief.table(("번호", "결과", "근거"), [(c["id"], c["result"], c["evidence"]) for c in review["checks"]])]
     if review["findings"]:
         parts.append("### 지적\n" + findings_table(review["findings"]))
+    if v["risk"]:
+        parts.append("### 위험도\n" + risk.text(v))
     parts.append(f"수정 {task['fix_rounds']}번 · 판정한 커밋 {(v['head'] or '없음')[:7]}")
     return "\n\n".join(parts)
 

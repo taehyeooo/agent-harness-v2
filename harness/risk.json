@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "grades": {"red": 70, "orange": 25},
+  "kinds": [
+    {"name": "판정 장치", "score": 100, "match": ["/.github/workflows/", "/.github/actions/", "CODEOWNERS", "/.githooks/", "/.husky/",
+      "harness/risk.json", "harness/risk.py", "harness/guard.py", "harness/verify.py", "harness/templates/verify.md"]},
+    {"name": "에이전트 규칙", "score": 70, "match": ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".claude/", ".codex/", ".cursor/", ".mcp.json"]},
+    {"name": "민감한 코드", "score": 60, "project": true, "match": [], "words": ["auth", "authentication", "authorization", "oauth", "login", "jwt", "session",
+      "password", "credential", "credentials", "secret", "secrets", "security", "payment", "payments", "billing", "checkout", "refund",
+      "migration", "migrations", "deploy", "deployment", "terraform"], "also": [".env*", "*.sql", "*.tf", "*.pem"]},
+    {"name": "설정과 의존성", "score": 45, "match": ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "Podfile", "Podfile.lock",
+      "requirements*.txt", "pyproject.toml", "poetry.lock", "uv.lock", "Gemfile", "Gemfile.lock", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock",
+      "*.gradle", "*.gradle.kts", "gradle.properties", "pom.xml", "Dockerfile*", "docker-compose*", "Makefile", "tsconfig*.json", "*.config.js",
+      "*.config.ts", "*.config.mjs", "vercel.json", "app.json", "eas.json", "application*.yml", "application*.yaml", "application*.properties"]},
+    {"name": "일반 코드", "score": 25, "match": []},
+    {"name": "문서와 테스트", "score": 5, "match": []}
+  ],
+  "tests": ["tests/", "test/", "__tests__/", "test_*.py", "*_test.py", "*_test.go", "*.test.*", "*.spec.*", "*Test.java", "*Test.kt", "*Tests.swift"],
+  "documents": ["*.md", "*.txt", "*.rst", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.svg", "*.webp", "*.pdf", "LICENSE"],
+  "generated": ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "Podfile.lock", "poetry.lock", "uv.lock", "Gemfile.lock", "go.sum", "Cargo.lock"],
+  "extras": {"lines": [300, 10], "files": [15, 10], "deleted_test_lines": [10, 15]},
+  "labels": {"risk:low": "green", "risk:medium": "orange", "risk:high": "red"}
+}
