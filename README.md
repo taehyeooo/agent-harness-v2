@@ -42,6 +42,8 @@ harness task finish sample T1 --pr 12
 harness verify start sample T1
 harness verify record sample T1
 harness risk sample T1
+harness report sample
+harness check run
 harness status
 harness sync
 ```
@@ -67,6 +69,6 @@ python tests/run.py
 | 3 | 검증 | 리뷰 중 |
 | 4 | 위험도 판정 | 리뷰 중 |
 | 5 | 실행 전 검사 | 리뷰 중 |
-| 6 | 배우기와 보고 | 예정 |
+| 6 | 배우기와 보고 | 리뷰 중 |
 | 7 | 연습 프로젝트 | 예정 |
 | 8 | v1에서 넘어오기 | 예정 |

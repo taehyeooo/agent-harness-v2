@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from harness import brief, config, decisions, github, projects, risk, tasks
+from harness import brief, config, decisions, github, learn, projects, report, risk, tasks
 from harness.risk import MARKS, worst
 from harness.store import HarnessError, Refused, SCHEMA, read_json, run_git
 
@@ -15,7 +15,7 @@ EXAMPLE = {"result": "pass, fail, skip 중 하나", "evidence": "실행한 것�
            "intent": "이 작업이 하려는 일 두세 문장", "architecture": "구조가 어떻게 바뀌는지"}
 
 
-def instructions(task, run, settled):
+def instructions(task, run, settled, rules):
     example = {"schema": SCHEMA, "task": task["id"], "run": run["id"], "head": run["head"],
                "intent": EXAMPLE["intent"], "architecture": EXAMPLE["architecture"],
                "checks": [{"id": i["id"], "result": EXAMPLE["result"], "evidence": EXAMPLE["evidence"]}
@@ -26,7 +26,7 @@ def instructions(task, run, settled):
                       constraints=brief.bullets(task["constraints"]),
                       paths=", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음",
                       measures=brief.measures(task), scenarios=brief.scenarios(task),
-                      context=brief.context(settled, False), references=brief.bullets(task["references"]),
+                      context=brief.context(settled, False, rules), references=brief.bullets(task["references"]),
                       example=json.dumps(example, ensure_ascii=False, indent=2), common=brief.template(brief.COMMON))
 
 
@@ -69,7 +69,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     extra = {}
     if task["report_file"]:
         extra["report.md"] = store.read(f"projects/{slug}/{task['report_file']}")["text"]
-    tasks.launch(store, slug, task, run, runner, instructions(task, run, decisions.settled(store, slug, tid)), folder, extra)
+    tasks.launch(store, slug, task, run, runner, instructions(task, run, decisions.settled(store, slug, tid), learn.approved(store, slug)), folder, extra)
     return run["id"]
 
 
@@ -92,6 +92,10 @@ def check(data, task, run):
     for c in checks:
         if c.get("result") not in RESULTS or not _text(c.get("evidence")):
             raise HarnessError(f"{c['id']}의 result나 evidence가 잘못됐습니다.")
+    diagram = data.get("diagram")
+    if diagram is not None and not (isinstance(diagram, str) and "```" not in diagram
+                                    and diagram.strip().startswith(("flowchart", "graph", "sequenceDiagram", "stateDiagram", "erDiagram"))):
+        raise HarnessError("diagram은 flowchart 같은 Mermaid 그림이어야 합니다.")
     if not isinstance(data.get("findings"), list):
         raise HarnessError("findings는 목록이어야 합니다.")
     for n, f in enumerate(data["findings"], 1):
@@ -142,7 +146,7 @@ def record(store, slug, tid, runner, gone=False):
         tasks.find_run(task, run["id"])["state"] = "finished"
         file = f"reviews/{tid}-{run['id']}.json"
         tx.write(f"projects/{slug}/{file}", {k: review[k] for k in ("schema", "task", "run", "head", "intent",
-                                                                    "architecture", "checks", "findings")})
+                                                                    "architecture", "checks", "findings", "diagram") if k in review})
         judge(store, slug, tx, task, review, file, found)
         tx.write(tasks.rel(slug, tid), task)
     return task, tasks.clean_up(store, slug, task, runner, role="verify")
@@ -224,14 +228,14 @@ def show(store, slug, tid):
     if not v:
         raise Refused(f"{tid}에는 판정이 없습니다.")
     review = store.read(f"projects/{slug}/{v['review']['file']}")
-    parts = [f"## {MARKS[v['grade']]} {tid} {task['title']}", f"### 의도\n{review['intent']}", f"### 구조\n{review['architecture']}",
+    parts = [f"## {MARKS[v['grade']]} {tid} {task['title']}", f"### 의도\n{review['intent']}", f"### 구조\n{review['architecture']}", report.picture(review, v),
              "### 확인한 것\n" + brief.table(("번호", "결과", "근거"), [(c["id"], c["result"], c["evidence"]) for c in review["checks"]])]
     if review["findings"]:
         parts.append("### 지적\n" + findings_table(review["findings"]))
     if v["risk"]:
         parts.append("### 위험도\n" + risk.text(v))
     parts.append(f"수정 {task['fix_rounds']}번 · 판정한 커밋 {(v['head'] or '없음')[:7]}")
-    return "\n\n".join(parts)
+    return "\n\n".join(filter(None, parts))
 
 
 def findings_table(findings):

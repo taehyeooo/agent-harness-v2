@@ -72,6 +72,9 @@ harness/
   github.py       PR 조회
   risk.py         바뀐 파일로 점수 계산
   risk.json       파일 종류와 점수
+  learn.py        실수에서 규칙 배우기
+  report.py       결정 요청과 결과 보고의 글
+  checks.py       예약 점검
   shell.py        셸 명령을 조각으로 나누기
   guard.py        실행 전 검사의 판정
   guard_hook.py   훅 입력과 답, 기록, 설치
@@ -243,7 +246,42 @@ projects/<slug>/
 | `reject` | 통과한 작업을 다시 고치게 한다. 수정 횟수에 센다 |
 | `cancel` | 작업을 그만둔다 |
 
-`lessons/L1.json`은 계기, 근거 지적, 규칙 초안, 상태를 담는다. 상태는 `proposed`, `approved`, `dropped`, `applied`다.
+### 배운 규칙 lessons/L1.json
+
+```json
+{
+  "schema": 1,
+  "id": "L1",
+  "status": "proposed",
+  "cause": "red",
+  "task": "T1",
+  "evidence": "중복 요청을 막는 키가 없었다",
+  "rule": "주문을 만드는 요청에는 중복 방지 키를 넣는다",
+  "where": "CLAUDE.md",
+  "at": "2027-01-05T12:00:00+09:00",
+  "pr": null
+}
+```
+
+- 계기 `cause`는 검증에서 떨어진 `red`, 사용자가 되돌려 보낸 `reject`, 사용자가 문제를 제기한 `issue`다.
+- `learn list`가 아직 초안이 없는 실패를 보여 준다. 초안은 매니저가 쓰고 사용자가 정한다.
+- 승인한 규칙만 구현과 검증 지시문에 들어간다. 레포 문서에 옮겨 적으면 `applied`로 바꾸고 지시문에서 뺀다. 같은 규칙을 두 번 읽히지 않는다.
+
+### 그림으로 보고하기
+
+변경이 크거나 구조가 바뀌면 검증 워커가 `review.json`의 `diagram`에 Mermaid 그림을 넣는다. 크다는 기준은 위험도의 줄 수와 파일 수 기준과 같다. 그림 없이 큰 변경이면 보고에 그렇다고 적는다. `report`의 글을 GitHub에 붙이면 그림으로 보인다.
+
+### 예약 점검
+
+| 이름 | 찾는 것 |
+|---|---|
+| `workers` | 끝났거나 사라졌는데 기록하지 않은 워커 |
+| `prs` | 병합됐는데 마무리하지 않은 PR, 판정 뒤 바뀐 PR, 확인하지 못한 PR |
+| `decisions` | 하루 넘게 답을 기다리는 결정 |
+| `folders` | 끝난 작업에 남은 작업 폴더 |
+| `state` | 상태 폴더와 실행 전 검사의 문제 |
+
+점검은 읽기만 한다. 예약은 기기의 예약 기능으로 `harness check run`을 부르는 것으로 하고, 켜는 것은 사용자가 정한다.
 
 ### 기기에만 두는 파일
 
@@ -349,9 +387,9 @@ projects/<slug>/
 | `guard install <slug>`, `guard uninstall <slug>`, `guard stats` | 훅을 넣고 빼고, 확인 창 횟수를 잰다 | 5 |
 | `decision ask`, `decision answer`, `decision list` | 작업을 막고, 답을 기록하고, 답에 맞게 푼다 | 2 |
 | `decision show` | 결정 요청 형식으로 보여 준다 | 6 |
-| `learn propose`, `learn answer` | 규칙 초안을 만들고 승인 여부를 기록한다 | 6 |
+| `learn list`, `learn propose`, `learn answer`, `learn applied` | 규칙 후보를 보고, 초안을 만들고, 승인 여부와 문서 반영을 기록한다 | 6 |
 | `report <slug>` | 결과 보고를 만든다 | 6 |
-| `check run <이름>` | 예약 점검 하나를 실행한다 | 6 |
+| `check run [이름]` | 예약 점검을 실행한다. 볼 것이 있으면 종료 코드가 1이다 | 6 |
 
 ## 7. 작업 지시문 틀
 
