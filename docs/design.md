@@ -60,7 +60,11 @@ flowchart TD
 ```
 harness/
   cli.py          명령 해석과 출력
-  store.py        상태 읽기와 쓰기, 잠금
+  store.py        상태 읽기와 쓰기, 잠금, 원격과 맞추기
+  config.py       기기별 사용자 설정
+  projects.py     프로젝트 등록과 조회
+  doctor.py       도구와 상태 폴더 점검
+  writing.py      커밋과 PR 글쓰기 검사
   tasks.py        작업 상태 전이, 병렬 한도, 파일 겹침
   brief.py        지시문 만들기
   review.py       review.json 검사와 최종 판정
@@ -112,7 +116,7 @@ projects/<slug>/
 - 모든 파일에 `schema` 번호를 둔다. 모르는 번호면 쓰지 않고 멈춘다.
 - 진행 중으로 들어가는 모든 전이에서 병렬 한도와 경로 겹침을 검사한다. 병렬 한도는 모든 프로젝트를 합쳐 센다.
 - 자기가 바꾼 파일만 골라 커밋한다. 커밋이 실패하면 파일은 그대로 두고 알린다. 다음 명령이 잠금을 잡은 뒤 남은 변경부터 커밋한다.
-- 원격에 올리는 것은 `harness sync`가 맡는다. 충돌하면 멈추고, 사용자가 `sync --resolve <파일> --use local|remote`로 고른다.
+- 원격에 올리는 것은 `harness sync`가 맡는다. 양쪽에서 같은 파일을 바꿨으면 줄이 달라도 충돌로 본다. 섞인 상태는 어느 쪽에도 없던 상태이기 때문이다. 충돌하면 아무것도 바꾸지 않고 멈추고, 사용자가 `sync --resolve <파일> --use local|remote`로 고른다.
 
 ### project.json
 
