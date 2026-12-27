@@ -11,7 +11,9 @@ from pathlib import Path, PurePosixPath
 
 SCHEMA = 1
 MARKER = "state.json"
+ATTRIBUTES = ".gitattributes"
 LOCK_SECONDS = 30
+GIT_SECONDS = 90
 # git 훅 안에서 불려도 상태 폴더만 보게 한다.
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
 
@@ -36,10 +38,17 @@ class Conflict(Refused):
 
 
 def run_git(root, *args, check=True):
+    """사람의 입력, 기기의 git 훅, 서명 창을 기다리지 않는다."""
     env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     try:
-        r = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=off", "-c", "core.autocrlf=false", *args],
-                           capture_output=True, encoding="utf-8", errors="replace", env=env)
+        r = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=off", "-c", "core.autocrlf=false",
+                            "-c", "core.hooksPath=.git/agent-harness-no-hooks", "-c", "commit.gpgsign=false", *args],
+                           capture_output=True, encoding="utf-8", errors="replace", env=env,
+                           stdin=subprocess.DEVNULL, timeout=GIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise HarnessError(f"git {args[0]}이 {GIT_SECONDS}초 안에 끝나지 않았습니다.") from None
     except FileNotFoundError:
         raise HarnessError("git을 찾을 수 없습니다.") from None
     if check and r.returncode:
@@ -95,9 +104,20 @@ def dump(data):
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
+def retry(action):
+    """Windows는 다른 프로세스가 파일을 쥔 짧은 순간에 PermissionError를 낸다."""
+    for attempt in range(50):
+        try:
+            return action()
+        except PermissionError:
+            if os.name != "nt" or attempt == 49:
+                raise
+            time.sleep(0.02)
+
+
 def read_json(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(retry(lambda: path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return None
     except ValueError as e:
@@ -116,14 +136,7 @@ def write_json(path, data):
         f.write(dump(data))
         f.flush()
         os.fsync(f.fileno())
-    for attempt in range(50):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:  # Windows는 누가 읽는 동안 바꿔 끼우지 못한다
-            if os.name != "nt" or attempt == 49:
-                raise
-            time.sleep(0.02)
+    retry(lambda: os.replace(tmp, path))
 
 
 class Transaction:
@@ -149,15 +162,21 @@ class Store:
         if not (self.root / ".git").exists() or read_json(self.root / MARKER) is None:
             raise HarnessError("상태 폴더가 준비되지 않았습니다. harness init --state-dir <경로>를 실행하세요.")
         git_dir = run_git(self.root, "rev-parse", "--absolute-git-dir").stdout.strip()
-        self.lock_path = Path(git_dir) / "agent-harness.lock"
+        self.git_dir = Path(git_dir)
+        self.lock_path = self.git_dir / "agent-harness.lock"
+        self.journal = self.git_dir / "agent-harness-journal.json"
+        self.merging = self.git_dir / "agent-harness-merging"
 
     @classmethod
     def create(cls, root):
         """빈 폴더나 빈 git 레포를 상태 폴더로 만든다. 이미 상태 폴더면 그대로 쓴다."""
         root = Path(root)
         if (root / ".git").exists() and (root / MARKER).exists():
-            return cls(root)
-        if root.exists() and any(p.name != ".git" for p in root.iterdir()):
+            store = cls(root)
+            store._first_commit()
+            return store
+        own = {".git", ATTRIBUTES, f".{MARKER}.tmp"}
+        if root.exists() and any(p.name not in own for p in root.iterdir()):
             raise HarnessError("다른 파일이 있는 폴더는 상태 폴더로 쓸 수 없습니다. 빈 폴더나 빈 레포를 고르세요.")
         if not (root / ".git").exists():
             parent = next(p for p in [root, *root.parents] if p.exists())
@@ -167,9 +186,17 @@ class Store:
             run_git(root, "init", "-q", "-b", "main")
         write_json(root / MARKER, {"schema": SCHEMA, "kind": "agent-harness-state"})
         store = cls(root)
-        with store.lock():
-            store._commit("chore: 상태 폴더 만들기", [MARKER])
+        store._first_commit()
         return store
+
+    def _first_commit(self):
+        """줄바꿈을 바꾸지 않는 설정까지 함께 커밋한다. 기기의 git 설정이 달라도 내용이 같아야 한다."""
+        with self.lock():
+            if run_git(self.root, "ls-files", MARKER, ATTRIBUTES).stdout.split() == [ATTRIBUTES, MARKER]:
+                if run_git(self.root, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode == 0:
+                    return
+            (self.root / ATTRIBUTES).write_text("* -text\n", encoding="utf-8", newline="\n")
+            self._commit("chore: 상태 폴더 만들기", [MARKER, ATTRIBUTES])
 
     def lock(self):
         return file_lock(self.lock_path)
@@ -194,30 +221,51 @@ class Store:
             self._recover()
             tx = Transaction(self)
             yield tx
-            changed = [rel for rel, data in tx.changes.items() if self.read(rel) != data]
-            for rel in changed:
-                write_json(self.path(rel), tx.changes[rel])
+            changed = {rel: data for rel, data in tx.changes.items() if self.read(rel) != data}
             if changed:
-                self._commit(message, changed)
+                write_json(self.journal, {"schema": SCHEMA, "message": message, "files": changed})
+                self._apply(message, changed)
+
+    def _apply(self, message, files):
+        """바꿀 내용을 먼저 저널에 적었으므로 중간에 꺼져도 다음 명령이 끝까지 적용한다."""
+        for rel, data in files.items():
+            write_json(self.path(rel), data)
+        self._commit(message, list(files))
+        self.journal.unlink()
 
     def _commit(self, message, files):
         try:
             run_git(self.root, "add", "--", *files)
-            run_git(self.root, "commit", "-q", "-m", message, "--", *files)
+            if run_git(self.root, "diff", "--cached", "--quiet", "--", *files, check=False).returncode:
+                run_git(self.root, "commit", "-q", "-m", message, "--", *files)
         except HarnessError as e:
-            raise HarnessError(f"파일은 저장했지만 커밋하지 못했습니다. 다음 명령이 이어서 커밋합니다.\n{e}") from None
+            raise HarnessError(f"파일은 저장했지만 커밋하지 못했습니다. 원인을 없애면 다음 명령이 이어서 커밋합니다.\n{e}") from None
 
     def _recover(self):
-        """쓰다가 꺼진 명령이 남긴 임시 파일을 지우고, 커밋하지 못한 변경을 커밋한다."""
+        """꺼진 명령이 하던 일을 마무리한다. 잠금 안에서만 부른다."""
+        if (self.git_dir / "MERGE_HEAD").exists():
+            if not self.merging.exists():
+                raise HarnessError("상태 폴더에서 직접 시작한 git merge가 있습니다. 끝내거나 취소한 뒤 다시 실행하세요.")
+            # 합치기 전에 모두 커밋했으므로 되돌려도 잃는 것이 없다
+            run_git(self.root, "reset", "-q", "--hard", "HEAD")
+        self.merging.unlink(missing_ok=True)
         for tmp in (self.root / "projects").glob("**/.*.json.tmp"):
             tmp.unlink()
-        left = run_git(self.root, "status", "--porcelain", "-z", "-uall", "--", "projects", MARKER).stdout
-        files = [entry[3:] for entry in left.split("\0") if entry]
-        if files:
-            self._commit("recover: 커밋하지 못한 변경 저장", files)
+        if left := read_json(self.journal):
+            self._apply(f"recover: {left['message']}", left["files"])
 
-    def pending(self):
-        return bool(run_git(self.root, "status", "--porcelain").stdout.strip())
+    def trouble(self):
+        """사람이 알아야 할 문제. 없으면 빈 글이다."""
+        if (self.git_dir / "index.lock").exists():
+            return "git 잠금 파일이 남아 있습니다. 실행 중인 git이 없으면 상태 폴더의 .git/index.lock을 지우세요."
+        if self.journal.exists() or self.merging.exists():
+            return "끝나지 않은 저장이 있습니다. 다음 저장이나 harness sync 때 이어서 합니다."
+        if self._edited():
+            return "직접 고친 상태 파일이 있습니다. 상태는 harness 명령으로만 바꾸세요."
+        return ""
+
+    def _edited(self):
+        return run_git(self.root, "status", "--porcelain", "-uno").stdout.strip()
 
     def remote(self):
         return run_git(self.root, "remote", "get-url", "origin", check=False).stdout.strip()
@@ -250,9 +298,12 @@ class Store:
             raise HarnessError("충돌하지 않은 파일입니다: " + ", ".join(sorted(set(resolve) - both)))
         if both - set(resolve):
             raise Conflict(sorted(both - set(resolve)))
+        if self._edited():
+            raise HarnessError("직접 고친 상태 파일이 있어 합치지 않았습니다. 상태 폴더에서 git status로 확인하세요.")
         if run_git(self.root, "merge-base", "--is-ancestor", "HEAD", upstream, check=False).returncode == 0:
             run_git(self.root, "merge", "-q", "--ff-only", upstream)
             return True
+        self.merging.touch()
         # 충돌 표시가 남을 수 있어도 아래에서 파일마다 고른 쪽으로 덮는다.
         r = run_git(self.root, "merge", "-q", "--no-commit", "--no-ff", upstream, check=False)
         try:
@@ -262,8 +313,9 @@ class Store:
                 raise HarnessError(f"상태를 합치지 못했습니다: {r.stderr.strip()}")
             run_git(self.root, "commit", "-q", "-m", "sync: 원격 상태 합치기")
         except HarnessError:
-            run_git(self.root, "merge", "--abort", check=False)
+            self._recover()
             raise
+        self.merging.unlink()
         return True
 
     def _changed(self, old, new):

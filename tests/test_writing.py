@@ -2,7 +2,7 @@ import subprocess
 import sys
 import unittest
 
-from harness.writing import problems
+from harness.writing import clean_commit, problems
 from tests.helpers import ROOT, TempCase
 
 GOOD = [
@@ -14,7 +14,11 @@ GOOD = [
     "docs: 범위 1-3 정리\n\nCo-Authored-By: A B <a@example.com>",
     "feat: 저장\n\n```\nf(설명) — x — y\n```",
     "feat: 저장\n# 주석 (설명) — — —",
+    "feat: 저장\n\n# ------ >8 ------\n+설명(풀이) — x — y",
     "fix: a — b",
+    "feat(훅): 추가",
+    "docs: 표\n\n| a | b |\n|---|---|\n| - | - |\n| — | — |",
+    "docs: 1–3장, 5–7장 정리",
 ]
 BAD = [
     "feat: 저장 — 잠금 — 커밋",
@@ -24,6 +28,7 @@ BAD = [
     "feat: 실행 전 검사(guard) 추가",
     "feat: guard (실행 전 검사) 추가",
     "feat: 저장\n\n잠금（전체）을 건다",
+    "feat: 저장--잠금--커밋",
 ]
 
 
@@ -31,12 +36,15 @@ class WritingTest(unittest.TestCase):
     def test_good(self):
         for m in GOOD:
             with self.subTest(m):
-                self.assertEqual(problems(m), [])
+                self.assertEqual(problems(clean_commit(m)), [])
 
     def test_bad(self):
         for m in BAD:
             with self.subTest(m):
-                self.assertTrue(problems(m))
+                self.assertTrue(problems(clean_commit(m)))
+
+    def test_pr_headings_are_checked(self):
+        self.assertTrue(problems("## 요약(실행 전 검사)"))
 
 
 class HookTest(TempCase):

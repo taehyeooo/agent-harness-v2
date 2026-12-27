@@ -6,7 +6,7 @@ def path(name):
     return f"projects/{name}/project.json"
 
 
-class SyncTest(TempCase):
+class SyncCase(TempCase):
     def setUp(self):
         super().setUp()
         self.remote = self.tmp / "remote.git"
@@ -26,6 +26,16 @@ class SyncTest(TempCase):
     def head(self, store):
         return git(store.root, "rev-parse", "HEAD")
 
+    def conflict(self):
+        self.put(self.a, "aa", status="todo", verdict=None, x=1, y=1, z=1)
+        self.a.sync()
+        self.b.sync()
+        self.put(self.a, "aa", status="done", verdict=None, x=1, y=1, z=1)
+        self.a.sync()
+        self.put(self.b, "aa", status="todo", verdict=None, x=1, y=1, z=2)
+
+
+class SyncTest(SyncCase):
     def test_different_files_are_merged(self):
         self.put(self.a, "aa", n=1)
         self.a.sync()
@@ -34,14 +44,6 @@ class SyncTest(TempCase):
         self.a.sync()
         self.assertEqual(self.a.read(path("bb"))["n"], 2)
         self.assertEqual(self.head(self.a), self.head(self.b))
-
-    def conflict(self):
-        self.put(self.a, "aa", status="todo", verdict=None, x=1, y=1, z=1)
-        self.a.sync()
-        self.b.sync()
-        self.put(self.a, "aa", status="done", verdict=None, x=1, y=1, z=1)
-        self.a.sync()
-        self.put(self.b, "aa", status="todo", verdict=None, x=1, y=1, z=2)
 
     def test_same_file_changed_on_both_sides_stops(self):
         # 줄이 달라 git은 합칠 수 있어도 상태로는 섞이면 안 된다

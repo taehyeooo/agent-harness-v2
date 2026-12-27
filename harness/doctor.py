@@ -69,10 +69,10 @@ def check_state():
     """[(이름, 결과, 설명)]"""
     try:
         store = config.open_store()
-    except HarnessError as e:
+        trouble, remote = store.trouble(), store.remote()
+    except (HarnessError, OSError) as e:
         return [("상태 폴더", "fail", str(e))]
-    left = ("warn", "커밋하지 못한 변경이 있습니다. 다음 저장 때 함께 커밋합니다.") if store.pending() else ("ok", "정상")
-    return [("상태 폴더", *left), ("상태 레포", *check_remote(store.remote()))]
+    return [("상태 폴더", *(("warn", trouble) if trouble else ("ok", "정상"))), ("상태 레포", *check_remote(remote))]
 
 
 def check_all():

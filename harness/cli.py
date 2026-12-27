@@ -9,6 +9,7 @@ from harness.store import HarnessError, Refused, Store
 
 MARKS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌"}
 PROJECT_FIELDS = ("repo", "base_branch", "test_command", "docs", "sensitive_paths", "deploy_commands", "paid_commands")
+LIST_FIELDS = PROJECT_FIELDS[3:]
 
 
 def print_json(data):
@@ -39,7 +40,11 @@ def cmd_doctor(a):
 
 
 def project_fields(a):
-    return {k: v for k in PROJECT_FIELDS if (v := getattr(a, k)) is not None}
+    fields = {k: v for k in PROJECT_FIELDS if (v := getattr(a, k)) is not None}
+    for value in fields.values():
+        if not all(v.strip() for v in ([value] if isinstance(value, str) else value)):
+            raise HarnessError("빈 값은 넣을 수 없습니다. 목록을 비우려면 --clear를 쓰세요.")
+    return {**fields, **{k: [] for k in getattr(a, "clear", None) or []}}
 
 
 def set_local_path(slug, path):
@@ -93,7 +98,7 @@ def cmd_status(a):
     for p in rows:
         print(f"{p['slug']}  {p['repo']}")
         if not p["test_command"]:
-            print("  다음: 테스트 명령을 적으세요. harness project set --test-command")
+            print(f"  다음: 테스트 명령을 적으세요. harness project set {p['slug']} --test-command <명령>")
     if not rows:
         print("등록한 프로젝트가 없습니다.\n다음: harness project add <이름> --repo <owner/name>")
 
@@ -135,6 +140,8 @@ def build_parser():
         for flag, dest in (("--doc", "docs"), ("--sensitive-path", "sensitive_paths"),
                            ("--deploy-command", "deploy_commands"), ("--paid-command", "paid_commands")):
             p.add_argument(flag, dest=dest, action="append", metavar="값", help="여러 번 쓸 수 있다. 예전 목록을 바꾼다")
+        if name == "set":
+            p.add_argument("--clear", action="append", choices=LIST_FIELDS, help="목록을 비운다")
     command(group, "list", cmd_project_list, "프로젝트 목록을 보여 준다", True)
 
     p = command(sub, "status", cmd_status, "진행 상황과 다음 할 일을 보여 준다", True)
@@ -156,3 +163,6 @@ def main(argv=None):
     except HarnessError as e:
         print(f"오류: {e}", file=sys.stderr)
         return e.code
+    except OSError as e:
+        print(f"오류: 파일을 다룰 수 없습니다: {e}", file=sys.stderr)
+        return 2
