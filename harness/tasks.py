@@ -270,7 +270,7 @@ def branch_folder(repo, branch):
     path = None
     for line in run_git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
         if line.startswith("worktree "):
-            path = line[9:]
+            path = str(Path(line[9:]))  # Windows에서 git은 /로 적는다
         elif line == f"branch refs/heads/{branch}":
             if Path(path).resolve() == Path(repo).resolve():
                 raise Refused(f"원본 폴더가 {branch} 브랜치를 쓰고 있습니다. 다른 브랜치로 바꾼 뒤 다시 하세요.")
