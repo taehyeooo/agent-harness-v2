@@ -148,11 +148,15 @@ def read_json(path):
 
 
 def write_json(path, data):
+    write_text(path, dump(data))
+
+
+def write_text(path, text):
     """임시 파일에 다 쓴 뒤 바꿔 끼운다. 중간에 꺼지면 예전 파일이 남는다."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(dump(data))
+        f.write(text)
         f.flush()
         os.fsync(f.fileno())
     retry(lambda: os.replace(tmp, path))

@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from harness import __version__, brief, config, decisions, doctor, projects, runners, risk, tasks, verify
+from harness import __version__, brief, config, decisions, doctor, guard_hook, projects, runners, risk, tasks, verify
 from harness.store import HarnessError, Refused, Store
 
 MARKS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌"}
@@ -188,6 +188,34 @@ def cmd_risk(a):
         print(note)
 
 
+def cmd_guard(a):
+    return guard_hook.run(sys.stdin.buffer, a.codex)
+
+
+def cmd_guard_install(a):
+    print_notes(guard_hook.install(a.slug))
+    print(f"실행 전 검사를 켰습니다: {a.slug}\n끄려면 터미널에서 harness guard uninstall {a.slug}")
+
+
+def cmd_guard_uninstall(a):
+    guard_hook.uninstall(a.slug)
+    print(f"실행 전 검사를 껐습니다: {a.slug}")
+
+
+def cmd_guard_stats(a):
+    s = guard_hook.stats()
+    if a.json:
+        return print_json(s)
+    if not s["total"]:
+        print("기록이 없습니다.")
+        return
+    print(f"{s['since'][:10]}부터 도구 호출 {s['total']}번")
+    for name, text in (("allow", "허용"), ("ask", "확인 요청"), ("deny", "막음"), ("pass", "도구에 맡김"), ("error", "검사 오류")):
+        print(f"  {text} {s[name]}번 {s[name] / s['total']:.1%}")
+    for rule, n in s["rules"].most_common():
+        print(f"    {rule} {n}번")
+
+
 def cmd_decision_ask(a):
     did = decisions.ask(config.open_store(), a.slug, read_input(a.file), a.task, get_runner() if a.task else None)
     print(f"결정 요청을 만들었습니다: {did}")
@@ -345,6 +373,14 @@ def build_parser():
     p = command(sub, "risk", cmd_risk, "바뀐 파일로 위험 점수를 계산해 보여 준다", True)
     p.add_argument("slug", metavar="프로젝트")
     p.add_argument("id", metavar="작업")
+
+    top = command(sub, "guard", cmd_guard, "실행 전 검사. 하위 명령이 없으면 훅으로 동작한다")
+    top.add_argument("--codex", action="store_true", help="Codex가 읽는 답으로 낸다")
+    group = top.add_subparsers(dest="action", metavar="동작")
+    for name, fn, text in (("install", cmd_guard_install, "프로젝트의 세션에 검사를 켠다"),
+                           ("uninstall", cmd_guard_uninstall, "검사를 끈다")):
+        command(group, name, fn, text).add_argument("slug", metavar="프로젝트")
+    command(group, "stats", cmd_guard_stats, "확인 요청과 막은 횟수를 보여 준다", True)
 
     group = sub.add_parser("decision", help="사용자가 정할 일을 묻고 답을 기록한다").add_subparsers(dest="action", required=True, metavar="동작")
     p = command(group, "ask", cmd_decision_ask, "결정을 요청한다. 작업을 적으면 그 작업을 막는다")

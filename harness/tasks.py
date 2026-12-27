@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from harness import brief, config, decisions, github, projects
+from harness import brief, config, decisions, github, guard_hook, projects
 from harness.store import HarnessError, Refused, SCHEMA, run_git
 
 MAX_ACTIVE = 5
@@ -327,6 +327,7 @@ def launch(store, slug, task, run, runner, text, folder, extra=None):
         for name, content in (extra or {}).items():
             write_local(path, name, content)
         file = write_local(path, "brief.md", text)
+        guard_hook.prepare(slug, path)
         if find_run(get(store, slug, tid), run["id"])["state"] != "starting":
             raise Refused("시작하는 동안 다른 명령이 이 작업을 바꿨습니다.")
         w["handle"] = runner.start(path, file, f"{slug} {tid} {task['title']}", run["agent"])

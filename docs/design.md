@@ -72,7 +72,9 @@ harness/
   github.py       PR 조회
   risk.py         바뀐 파일로 점수 계산
   risk.json       파일 종류와 점수
-  guard.py        실행 전 검사
+  shell.py        셸 명령을 조각으로 나누기
+  guard.py        실행 전 검사의 판정
+  guard_hook.py   훅 입력과 답, 기록, 설치
   runners/
     base.py       실행기 약속
     orca.py       Orca 실행기
@@ -344,7 +346,7 @@ projects/<slug>/
 | `task done <slug> <id> [--gone]` | 병합된 head를 판정 head와 비교하고 작업 폴더를 정리한다 | 3 |
 | `risk <slug> <id>` | 점수와 이유를 보여 준다. 점수를 넣는 인수는 없다 | 4 |
 | `guard` | 훅이 부른다. 표준입력으로 도구 호출을 받는다 | 5 |
-| `guard install <레포>`, `guard uninstall <레포>`, `guard stats` | 훅을 넣고 빼고, 확인 창 횟수를 잰다 | 5 |
+| `guard install <slug>`, `guard uninstall <slug>`, `guard stats` | 훅을 넣고 빼고, 확인 창 횟수를 잰다 | 5 |
 | `decision ask`, `decision answer`, `decision list` | 작업을 막고, 답을 기록하고, 답에 맞게 푼다 | 2 |
 | `decision show` | 결정 요청 형식으로 보여 준다 | 6 |
 | `learn propose`, `learn answer` | 규칙 초안을 만들고 승인 여부를 기록한다 | 6 |
@@ -492,6 +494,7 @@ projects/<slug>/
 | 금지 | 보호 브랜치 강제 push와 삭제 | 대상이 보호 브랜치인 `--force`, `--force-with-lease`, `+main`, `:main` |
 | 금지 | 보호 브랜치 병합 | `gh pr merge`, 병합 API, 보호 브랜치로 바로 push |
 | 금지 | 하네스 설정과 상태 직접 수정 | `~/.config/agent-harness/`와 상태 폴더에 쓰기 |
+| 금지 | 검사 끄기 | `harness guard uninstall`. 사용자가 터미널에서 직접 한다 |
 | 금지 | 워커의 하네스 상태 변경 | 워커 세션의 `task`, `verify`, `decision answer`, `learn answer`, `guard install` 명령 |
 | 질문 | 운영 배포 | 프로젝트의 `deploy_commands`와 잘 알려진 배포 명령 |
 | 질문 | 유료 서비스 | 프로젝트의 `paid_commands`와 잘 알려진 결제, 요금제 명령 |
@@ -531,10 +534,11 @@ main 병합은 CLAUDE.md에 따라 금지로 둔다. 자동 병합은 관찰 기
 
 ### 설치와 복구
 
+- 처음에는 꺼져 있다. 사용자가 `guard install`로 켠 프로젝트에서만 동작한다.
 - 훅은 개발 중인 작업 폴더가 아니라 설치된 버전을 부른다. 개발 브랜치의 실수가 모든 세션을 막지 않는다.
 - `guard install`은 설치된 실행 파일의 절대 경로를 서비스 레포의 `.claude/settings.local.json`에 적는다. git이 관리하지 않는 파일이라 개인 경로가 공개되지 않는다.
-- 새 작업 폴더에는 이 파일이 따라오지 않는다. `task start`가 폴더를 만든 뒤, 세션을 띄우기 전에 훅을 넣는다.
-- 검사가 고장 나면 에이전트는 스스로 풀 수 없다. 사용자가 터미널에서 `harness guard uninstall <레포>`를 실행하거나 예전 버전을 다시 설치한다. 차단 안내문에 이 방법을 적는다.
+- 새 작업 폴더에는 이 파일이 따라오지 않는다. 켜진 프로젝트면 `task start`와 `verify start`가 폴더를 만든 뒤, 세션을 띄우기 전에 훅을 넣는다.
+- 검사가 고장 나면 에이전트는 스스로 풀 수 없다. 사용자가 터미널에서 `harness guard uninstall <slug>`를 실행하거나 예전 버전을 다시 설치한다. 차단 안내문에 이 방법을 적는다.
 
 ### 실패했을 때
 
@@ -552,7 +556,21 @@ main 병합은 CLAUDE.md에 따라 금지로 둔다. 자동 병합은 관찰 기
 - 허용할 때 훅이 `allow`를 명시해서 돌려준다. 아무 답도 하지 않으면 도구의 기본 확인 창이 뜰 수 있다.
 - 사용자 설정의 `deny`와 `ask` 규칙은 훅의 `allow`보다 앞선다. `guard install`이 겹치는 규칙을 찾아 알려 준다.
 - Claude Code가 스스로 묻는 몇 가지 동작은 훅으로 없앨 수 없다. 5단계에서 실제 횟수를 재서 보고한다.
-- Codex 훅의 응답 형식과 실패 동작은 5단계를 시작할 때 따로 확인한다.
+- `AskUserQuestion`과 `ExitPlanMode`에는 답하지 않는다. 사용자에게 묻는 도구를 대신 허용하지 않는다.
+- Codex 훅은 묻기를 지원하지 않는다. 묻기로 답하면 훅 실패로 처리되고 도구가 그대로 실행된다. 그래서 `guard --codex`는 묻기를 막음으로 바꾼다. 훅이 실패했을 때의 동작이 문서에 분명하지 않아 자동 설치는 넣지 않았다.
+
+### 재 본 결과
+
+지난 세션 150개의 도구 호출 24,690번을 판정 함수에만 넣어 보았다. 실제 세션에 켜서 잰 값은 아니다.
+
+| 판정 | 횟수 | 비율 |
+|---|---|---|
+| 허용 | 24,179 | 97.9% |
+| 막음 | 330 | 1.3% |
+| 확인 요청 | 110 | 0.4% |
+| 도구에 맡김 | 71 | 0.3% |
+
+막은 것의 95%는 `gh pr merge`였고, 확인 요청은 모두 배포 명령과 DB 변경 도구였다. 사용자 설정의 묻는 규칙과 도구가 스스로 묻는 확인 창은 여기에 들어 있지 않다.
 
 ### 한계
 
