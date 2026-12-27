@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from harness import __version__, config, doctor, projects
+from harness import __version__, brief, config, decisions, doctor, projects, runners, tasks
 from harness.store import HarnessError, Refused, Store
 
 MARKS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌"}
@@ -85,15 +85,112 @@ def cmd_project_list(a):
         print("등록한 프로젝트가 없습니다.")
 
 
+def read_input(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise HarnessError(f"JSON 파일을 읽을 수 없습니다: {path}: {e}") from None
+
+
+def get_runner():
+    return runners.get(config.runner_name())
+
+
+def print_notes(notes):
+    for n in notes:
+        print(f"참고: {n}")
+
+
+def cmd_task_add(a):
+    tid = tasks.add(config.open_store(), a.slug, read_input(a.file))
+    print(f"작업을 등록했습니다: {tid}\n다음: harness task start {a.slug} {tid}")
+
+
+def cmd_task_brief(a):
+    store = config.open_store()
+    print(brief.implement(projects.get(store, a.slug), tasks.get(store, a.slug, a.id)))
+
+
+def cmd_task_start(a):
+    run = tasks.start(config.open_store(), a.slug, a.id, get_runner(), a.replace, a.gone)
+    print(f"워커를 시작했습니다: {a.id} {run}")
+
+
+def cmd_task_finish(a):
+    tasks.finish(config.open_store(), a.slug, a.id, get_runner(), a.pr, a.gone)
+    print(f"구현 완료를 기록했습니다: {a.id}")
+
+
+def cmd_task_cancel(a):
+    print_notes(tasks.cancel(config.open_store(), a.slug, a.id, get_runner(), a.reason))
+    print(f"작업을 그만뒀습니다: {a.id}")
+
+
+def cmd_task_resume(a):
+    decisions.resume(config.open_store(), a.slug, a.id)
+    print(f"작업을 이어 갑니다: {a.id}")
+
+
+def cmd_decision_ask(a):
+    did = decisions.ask(config.open_store(), a.slug, read_input(a.file), a.task)
+    print(f"결정 요청을 만들었습니다: {did}")
+
+
+def cmd_decision_answer(a):
+    print_notes(decisions.answer(config.open_store(), a.slug, a.id, a.answer, a.effect))
+    print(f"답을 기록했습니다: {a.id}")
+
+
+def cmd_decision_list(a):
+    store = config.open_store()
+    if a.slug:
+        projects.get(store, a.slug)
+    rows = [(s, d) for s, d in decisions.all_decisions(store, a.slug) if a.all or d["answer"] is None]
+    if a.json:
+        return print_json([{"project": s, **d} for s, d in rows])
+    for s, d in rows:
+        print(f"{s} {d['id']}  {d['problem']}  {'답: ' + d['answer'] if d['answer'] else '답 기다림'}")
+    if not rows:
+        print("기다리는 결정이 없습니다.")
+
+
+NEXT = {"todo": "harness task start {0} {1}", "running": "끝나면 harness task finish {0} {1} --pr <번호>"}
+WORKER = {"working": "일하는 중", "finished": "끝남", "failed": "실패", "unknown": "확인 못 함"}
+
+
+def next_step(store, slug, t):
+    if t["status"] == "blocked":
+        d = decisions.get(store, slug, t["blocked_by"]["decision"])
+        if d["answer"] is None:
+            return f"결정 {d['id']}에 답하기: {d['problem']}"
+        return f"harness task {'cancel' if d['effect'] == 'cancel' else 'resume'} {slug} {t['id']}"
+    return NEXT.get(t["status"], "").format(slug, t["id"])
+
+
+def worker_label(slug, t):
+    run = t["runs"][-1] if t["runs"] else None
+    if t["status"] not in tasks.ACTIVE or not run or run["state"] not in tasks.LIVE:
+        return ""
+    if run["machine"] != config.machine():
+        return f"워커: {run['machine']}에서 실행"
+    return "워커: " + WORKER[tasks.worker_status(slug, t["id"], run, runners.get(run["runner"]))]
+
+
 def cmd_status(a):
     store = config.open_store()
     rows = [projects.get(store, a.slug)] if a.slug else projects.all_projects(store)
+    found = tasks.all_tasks(store, a.slug)
     if a.json:
-        return print_json({"projects": rows})
+        return print_json({"projects": rows, "tasks": [{"project": s, **t} for s, t in found]})
     for p in rows:
         print(f"{p['slug']}  {p['repo']}")
         if not p["test_command"]:
             print("  다음: 테스트 명령을 적으세요. harness project set --test-command")
+        for s, t in found:
+            if s == p["slug"] and t["status"] not in tasks.CLOSED:
+                print("  " + "  ".join(filter(None, (t["id"], t["status"], t["title"], worker_label(s, t)))))
+                if step := next_step(store, s, t):
+                    print(f"      다음: {step}")
     if not rows:
         print("등록한 프로젝트가 없습니다.\n다음: harness project add <이름> --repo <owner/name>")
 
@@ -136,6 +233,40 @@ def build_parser():
                            ("--deploy-command", "deploy_commands"), ("--paid-command", "paid_commands")):
             p.add_argument(flag, dest=dest, action="append", metavar="값", help="여러 번 쓸 수 있다. 예전 목록을 바꾼다")
     command(group, "list", cmd_project_list, "프로젝트 목록을 보여 준다", True)
+
+    group = sub.add_parser("task", help="작업을 등록하고 맡긴다").add_subparsers(dest="action", required=True, metavar="동작")
+
+    def task_command(name, fn, text):
+        p = command(group, name, fn, text)
+        p.add_argument("slug", metavar="프로젝트")
+        if name != "add":
+            p.add_argument("id", metavar="작업")
+        return p
+
+    task_command("add", cmd_task_add, "작업을 등록한다").add_argument("--file", required=True, metavar="작업.json")
+    task_command("brief", cmd_task_brief, "지시문을 미리 본다")
+    p = task_command("start", cmd_task_start, "워커를 띄운다")
+    p.add_argument("--replace", action="store_true", help="쓰던 워커를 멈추고 새 워커로 바꾼다")
+    p.add_argument("--gone", action="store_true", help="예전 워커가 없다는 것을 직접 확인했다")
+    p = task_command("finish", cmd_task_finish, "구현 완료를 기록한다")
+    p.add_argument("--pr", type=int, metavar="번호")
+    p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
+    task_command("cancel", cmd_task_cancel, "작업을 그만두고 정리한다").add_argument("--reason", required=True, metavar="이유")
+    task_command("resume", cmd_task_resume, "답을 받은 작업을 이어 간다")
+
+    group = sub.add_parser("decision", help="사용자가 정할 일을 묻고 답을 기록한다").add_subparsers(dest="action", required=True, metavar="동작")
+    p = command(group, "ask", cmd_decision_ask, "결정을 요청한다. 작업을 적으면 그 작업을 막는다")
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("--task", metavar="작업")
+    p.add_argument("--file", required=True, metavar="결정.json")
+    p = command(group, "answer", cmd_decision_answer, "사용자의 답을 기록한다")
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("id", metavar="결정")
+    p.add_argument("--answer", required=True, metavar="답")
+    p.add_argument("--effect", default="resume", choices=decisions.EFFECTS, help="답이 작업에 주는 변화")
+    p = command(group, "list", cmd_decision_list, "기다리는 결정을 보여 준다", True)
+    p.add_argument("slug", nargs="?", metavar="프로젝트")
+    p.add_argument("--all", action="store_true", help="답한 것도 보여 준다")
 
     p = command(sub, "status", cmd_status, "진행 상황과 다음 할 일을 보여 준다", True)
     p.add_argument("slug", nargs="?", metavar="이름")

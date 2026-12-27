@@ -14,7 +14,10 @@ dynamic = ["version"]
 harness = "harness.cli:main"
 
 [tool.setuptools]
-packages = ["harness"]
+packages = ["harness", "harness.runners"]
+
+[tool.setuptools.package-data]
+harness = ["templates/*.md"]
 
 [tool.setuptools.dynamic]
 version = {attr = "harness.__version__"}
