@@ -2,6 +2,7 @@ import io
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -122,6 +123,77 @@ class TableTest(unittest.TestCase):
         self.check("allow", ["", "foo --bar", "echo 'unclosed", "echo $((1+2))", "for i in 1 2; do echo $i; done", "a() { ls; }; a",
                              "python3 - <<'EOF'\nprint('x')\nEOF", "echo a & wait", "ls 2>&1 | tee out.txt", "[[ -f a ]] && ls", "case x in a) ls;; esac"])
 
+    def test_heredoc_message_does_not_hide_or_invent_commands(self):
+        for body in ("fix: don't break", 'say "hi', "(열린 괄호", "닫힌 괄호)", "1) 검사\n2) `gh pr merge` 막기", "`cat .env` 막기"):
+            text = f"git commit -m \"$(cat <<'E'\n{body}\nE\n)\""
+            self.check("allow", [text, text + " && git push origin feat/x"])
+            self.check("deny", [text + " && git push origin main", text + "\ngh pr merge 1 --squash"])
+        self.check("deny", ['x="$(case a in a) ls;; esac)"; gh pr merge 1', "echo $((1 + (2))) && gh pr merge 1", 'echo "$(echo $(cat .env))"'])
+
+    def test_options_before_subcommand(self):
+        self.check("ask", [
+            "kubectl -n prod apply -f x", "kubectl --context prod apply -f x", "terraform -chdir=infra apply", "aws --profile p s3 sync a s3://b",
+            "supabase --debug db push", "npm --prefix web publish", "pnpm -r publish", "pnpm --filter web run deploy", "npm run -w web deploy",
+            "npm -w web run deploy", "vercel deploy --target production", "pnpm exec vercel --prod", "yarn vercel --prod", "bun x vercel --prod",
+            "kubectl rollout restart deploy/x", "npx --package vercel vercel --prod"])
+
+    def test_reading_deploy_state_is_not_asked(self):
+        self.check("allow", [
+            "kubectl rollout status deploy/x", "kubectl apply --dry-run=client -f x", "npm publish --dry-run", "terraform apply --help", "make -n deploy",
+            "vercel alias ls", "vercel logs --prod", "aws s3 sync s3://b ./local", "ssh host 'journalctl -u deploy --since today'", "ssh host 'ls /srv/deploy'"])
+        self.check("ask", ["ssh -p 22 me@host 'cd /srv && ./deploy.sh'", "ssh host docker compose up -d", "ssh host 'bash /srv/deploy.sh'"])
+
+    def test_registered_commands_match_how_they_are_run(self):
+        def run(own, command):
+            c = ctx()
+            c.deploy = [own]
+            return guard.decide("Bash", {"command": command}, c)[0]
+        for own in ("cd infra && ./deploy.sh", "ENV=prod ./deploy.sh", "sudo ./deploy.sh", "npx release", "./deploy.sh 'a b'"):
+            with self.subTest(own):
+                self.assertEqual(run(own, own), "ask")
+        for command in ("bash ./deploy.sh", "infra/deploy.sh prod", "cd infra; ./deploy.sh"):
+            self.assertEqual(run("./deploy.sh", command), "ask")
+        self.assertEqual(run("./deploy.sh", "cat deploy.sh"), "allow")
+        self.assertEqual(run("cd infra && ./deploy.sh", "cd infra && ls"), "allow")
+
+    def test_push_target_from_variable(self):
+        texts = ['git push -u origin "$(git branch --show-current)"', 'b=$(git branch --show-current)\ngit push -u origin "$b"',
+                 'cd "$(git rev-parse --show-toplevel)" && git push', 'cd "$REPO" && git push', "cd - && git push"]
+        self.check("deny", texts + ['BRANCH=main\ngit push origin "$BRANCH"'], branch="main")
+        self.check("allow", texts)
+        self.check("deny", ['BRANCH=main\ngit push origin "$BRANCH"', 'export B=main; git push origin HEAD:$B'])
+
+    def test_moving_to_another_branch_first(self):
+        self.check("allow", [
+            "git checkout feat/y && git push", "git checkout --track origin/feat/z && git push", "gh pr checkout 3 && git push",
+            "git worktree add ../w -b feat/z && cd ../w && git push -u origin HEAD", "git switch -c feat/y\ncd sub\ngit push", "git push --tags"], branch="main")
+        self.check("deny", ["git checkout a.txt && git push", "git worktree add ../w -b feat/z && git push", "git push --tags origin main"], branch="main")
+
+    def test_secret_files_in_common_shapes(self):
+        self.check("deny", [
+            "cat .env*", "cat .env{,.local}", "find . -name .env -exec cat {} \\;", 'find . -name ".env*" | xargs cat', "git show HEAD:.env", "git diff .env",
+            "ssh h 'cat /srv/app/.env'", "docker exec x env", "docker exec -it x sh -c 'cat .env'", "kubectl exec pod -- printenv", "grep -r --include=.env KEY ."])
+        self.check("allow", [
+            "find . -name .env", "find . -name '*.py' -exec cat {} \\;", "git diff --stat .env", "git log --oneline -- .env", "git diff -- . ':!.env'",
+            "git add .env.example", "docker exec x ls", "cat *.json", "cat *", "git show HEAD:src/a.py"])
+
+    def test_not_a_secret(self):
+        self.check("allow", [
+            'for key in a b; do echo "$key"; done', 'while IFS== read -r key val; do echo "$key"; done < x.txt', 'echo "$cache_key"',
+            'echo "TOKEN_COUNT=$TOKEN_COUNT"', "grep -r foo . --exclude .env", "rg -n foo --glob '!*.key'", "grep -A 3 .env README.md", "command -v env",
+            'echo "${API_KEY:+있음}"'])
+        self.check("deny", ["echo $KEY", "echo $STRIPE_KEY", "grep -A 3 KEY .env", "rg -n -e KEY .env", 'echo "${API_KEY:-x}"'])
+
+    def test_windows_paths(self):
+        c = ctx()
+        c.home, c.closed = "C:/Users/me", ["C:/Users/me/.config/agent-harness"]
+        for p in ("/c/Users/me/.config/agent-harness/config.json", "C:/Users/me/.config/agent-harness/config.json", "~/.config/agent-harness/config.json"):
+            with self.subTest(p):
+                self.assertEqual(guard.decide("Bash", {"command": f"rm {p}"}, c)[0], "deny")
+
+    def test_outline_has_no_arguments(self):
+        self.assertEqual(guard.outline("export DB_PASS=hunter2; mysql -phunter2 && git -C a push origin main"), "export; mysql; git push")
+
 
 class ToolTest(unittest.TestCase):
     def decide(self, tool, **kw):
@@ -131,6 +203,13 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(self.decide("Read", file_path="/repo/.env"), "deny")
         self.assertEqual(self.decide("Read", file_path="/repo/.env.example"), "allow")
         self.assertEqual(self.decide("Grep", pattern="KEY", path="/repo/.env", output_mode="content"), "deny")
+
+        self.assertEqual(self.decide("Grep", pattern="KEY", path="/repo", glob=".env", output_mode="content"), "deny")
+        self.assertEqual(self.decide("Grep", pattern="KEY", path="/repo", glob=".env"), "allow")
+
+    def test_other_shell_tools(self):
+        for tool in ("Monitor", "PowerShell"):
+            self.assertEqual(self.decide(tool, command="git push origin main"), "deny")
 
     def test_mcp(self):
         self.assertEqual(self.decide("mcp__github__merge_pull_request", number=1), "deny")
@@ -151,7 +230,19 @@ class MaskTest(unittest.TestCase):
                              ("x sk-ant-" + "b2" * 20, "sk-ant-b2")):
             with self.subTest(text):
                 self.assertNotIn(secret, guard_hook.mask(text))
+        for text in ("curl -d '{\"password\":\"hunter2\"}' x", "mysql -phunter2", "curl -u me:hunter2 x", "export DB_PASS=hunter2", "sshpass -p hunter2 ssh x",
+                     "redis-cli -a hunter2", "curl -H 'Cookie: session=hunter2; b=hunter2'", "curl -H 'Authorization: hunter2'", "curl x?key=hunter2",
+                     "gh secret set API_KEY --body hunter2", "x " * 190 + "password=hunter2hunter2" * 9):
+            with self.subTest(text):
+                self.assertNotIn("hunter2", guard_hook.mask(text))
         self.assertEqual(guard_hook.mask("npm test"), "npm test")
+
+    def test_long_words_are_fast(self):
+        start = time.perf_counter()
+        for word in ("aB3", "token", "token=", "a-"):
+            guard_hook.mask("echo " + word * 20000)
+            guard.decide("Bash", {"command": "echo " + word * 20000}, ctx())
+        self.assertLess(time.perf_counter() - start, 5)
 
 
 class HookTest(TempCase):
@@ -211,6 +302,8 @@ class HookTest(TempCase):
         self.assertEqual([r["verdict"] for r in rows], ["allow", "allow", "deny", "ask", "allow"])
         self.assertEqual((rows[0]["project"], rows[0]["who"]), ("sample", "manager"))
         self.assertNotIn("Bearer abc", json.dumps(rows))
+        self.assertEqual((rows[0]["text"], rows[4]["text"]), ("ls", "curl"))
+        self.assertIn("cat .env", rows[2]["text"])
         stats = json.loads(self.ok("guard", "stats", "--json"))
         self.assertEqual((stats["total"], stats["ask"], stats["deny"]), (5, 1, 1))
 
@@ -218,6 +311,16 @@ class HookTest(TempCase):
         log = config.config_dir() / "log"
         log.write_text("파일", encoding="utf-8")
         self.assertEqual(self.hook("ls")[1]["permissionDecision"], "allow")
+
+    def test_strange_letters_do_not_block(self):
+        raw = '{"tool_name": "Bash", "tool_input": {"command": "echo \\ud83d --no-verify; \\ud83d"}}'
+        self.assertEqual(self.hook(raw=raw)[1]["permissionDecision"], "allow")
+        self.assertEqual(len(guard_hook.records()), 1)
+
+    def test_registered_command_must_be_one(self):
+        for bad in ("a && b", "cd x", " "):
+            with self.subTest(bad):
+                self.assertNotEqual(self.cli("project", "set", "sample", "--deploy-command", bad)[0], 0)
 
 
 class DoctorTest(TempCase):
@@ -270,3 +373,63 @@ class InstallTest(HookTest):
         with mock.patch.object(guard_hook, "executable", return_value="/x"), self.assertRaises(HarnessError):
             guard_hook.install("sample")
         self.assertEqual(f.read_text(encoding="utf-8"), "{")
+
+    def test_agent_cannot_edit_the_hook_file(self):
+        def edit():
+            raw = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(self.repo / ".claude/settings.local.json")}, "cwd": str(self.repo)})
+            return self.hook(raw=raw)[1]["permissionDecision"]
+        self.assertEqual(edit(), "allow")
+        self.install()
+        self.assertEqual(edit(), "deny")
+
+    def test_doctor_finds_missing_hook(self):
+        exe = self.tmp / "harness"
+        exe.write_text("", encoding="utf-8")
+        self.install(str(exe))
+        self.assertEqual(doctor.check_guard()[0], "ok")
+        (self.repo / ".claude/settings.local.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(doctor.check_guard()[0], "fail")
+
+    def worker(self):
+        folder = self.tmp / "work"
+        git(self.tmp, "init", "-q", str(folder))
+        config.set_worker("sample/T1/run-1", {"path": str(folder), "role": "implement", "handle": "x"})
+        return folder
+
+    def test_worker_folder_gets_hook_only_when_enabled(self):
+        folder = self.worker()
+        guard_hook.prepare("sample", folder)
+        self.assertFalse((folder / ".claude").exists())
+        self.install()
+        guard_hook.prepare("sample", folder)
+        self.assertTrue((folder / ".claude/settings.local.json").exists())
+
+    def test_uninstall_goes_on_after_a_failure(self):
+        folder = self.worker()
+        self.install()
+        guard_hook.prepare("sample", folder)
+        (self.repo / ".claude/settings.local.json").write_text("{", encoding="utf-8")
+        code, out, _ = self.cli("guard", "uninstall", "sample")
+        self.assertEqual(code, 1)
+        self.assertIn(str(self.repo), out)
+        self.assertNotIn("PreToolUse", (folder / ".claude/settings.local.json").read_text(encoding="utf-8"))
+        self.assertFalse(guard_hook.enabled("sample"))
+
+    def test_empty_hooks_and_missing_repo(self):
+        f = self.repo / ".claude/settings.local.json"
+        f.parent.mkdir()
+        f.write_text('{"hooks": null, "permissions": null}', encoding="utf-8")
+        self.install()
+        self.repo.rename(self.tmp / "moved")
+        self.ok("guard", "uninstall", "sample")
+
+    @unittest.skipIf(os.name == "nt", "심볼릭 링크")
+    def test_link_is_kept(self):
+        real = self.tmp / "mine.json"
+        real.write_text("{}", encoding="utf-8")
+        f = self.repo / ".claude/settings.local.json"
+        f.parent.mkdir()
+        f.symlink_to(real)
+        self.install()
+        self.assertTrue(f.is_symlink())
+        self.assertIn("PreToolUse", real.read_text(encoding="utf-8"))

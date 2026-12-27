@@ -3,6 +3,9 @@ import re
 from dataclasses import dataclass, field
 
 QUOTED = "\ue000"  # 작은따옴표나 역슬래시로 글자가 된 $
+UNKNOWN = "\ue001"  # 실행해 봐야 아는 값
+CURRENT = "\ue002"  # 현재 브랜치 이름
+ASKS_BRANCH = (["git", "branch", "--show-current"], ["git", "rev-parse", "--abbrev-ref", "HEAD"], ["git", "symbolic-ref", "--short", "HEAD"])
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "time", "!", "{", "}", "(", ")", "coproc"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 WRAPPERS = {"sudo": "ugCDhpRrTt", "command": "", "exec": "a", "nohup": "", "nice": "n", "env": "uSC", "timeout": "ks", "stdbuf": "ioe",
@@ -18,6 +21,7 @@ class Command:
     writes: list = field(default_factory=list)
     reads: list = field(default_factory=list)
     stdin: str = None
+    piped: bool = False  # xargs로 앞 명령의 결과를 받는다
 
     @property
     def name(self):
@@ -46,16 +50,25 @@ def close(text, i, end):
 
 
 class Reader:
-    def __init__(self, text, depth):
-        self.text, self.depth, self.i = text, depth, 0
+    """inside면 $( 안쪽을 읽는 중이고, 짝이 맞는 )에서 멈춘다. heredoc과 따옴표를 아는 채로 짝을 찾는다."""
+
+    def __init__(self, text, depth, i=0, inside=False):
+        self.text, self.depth, self.i, self.inside = text, depth, i, inside
+        self.parens = self.cases = 0
         self.out, self.cmd, self.word, self.bare, self.redirect = [], Command(), None, True, None
         self.heredocs = []
 
     def add(self, s):
         self.word = (self.word or "") + s
 
-    def nested(self, text):
-        self.out += parse(text, self.depth + 1)
+    def nested(self, text, i=0, inside=False):
+        """안쪽 명령을 읽어 더하고, 끝난 위치와 결과로 들어갈 글자를 돌려준다."""
+        if self.depth >= DEPTH:
+            return (close(text, i, ")") if inside else len(text)), UNKNOWN
+        r = Reader(text, self.depth + 1, i, inside)
+        found = r.read()
+        self.out += found
+        return r.i, CURRENT if len(found) == 1 and found[0].words in ASKS_BRANCH else UNKNOWN
 
     def end_word(self):
         if self.word is None:
@@ -77,22 +90,23 @@ class Reader:
         self.redirect = None
         if self.cmd.words or self.cmd.writes or self.cmd.reads:
             self.out.append(self.cmd)
+            first = next((w for w in self.cmd.words if w not in KEYWORDS), "")
+            self.cases += (first == "case" and "in" in self.cmd.words) - (first == "esac" and self.cases > 0)
         self.cmd = Command()
 
     def substitution(self):
         """$( 나 백틱 안쪽을 명령으로 읽는다. 읽었으면 참."""
         t, i = self.text, self.i
         if t.startswith("$(", i):
-            j = close(t, i + 2, ")")
-            self.nested(t[i + 2:j])
+            j, value = self.nested(t, i + 2, True)
         elif t[i] == "`":
             j = i + 1
             while j < len(t) and t[j] != "`":
                 j += 2 if t[j] == "\\" else 1
-            self.nested(t[i + 1:j].replace("\\`", "`"))
+            _, value = self.nested(t[i + 1:j].replace("\\`", "`"))
         else:
             return False
-        self.add("\ue001")  # 실행해 봐야 아는 값
+        self.add(value)
         self.i = j + 1
         return True
 
@@ -125,7 +139,10 @@ class Reader:
             cmd.stdin = "\n".join(lines)
             if not literal and unwrap(cmd).name not in SHELLS:
                 for m in re.finditer(r"\$\(|`", cmd.stdin):
-                    self.nested(cmd.stdin[m.end():close(cmd.stdin, m.end(), ")" if m[0] == "$(" else "`")])
+                    if m[0] == "$(":
+                        self.nested(cmd.stdin, m.end(), True)
+                    else:
+                        self.nested(cmd.stdin[m.end():close(cmd.stdin, m.end(), "`")])
         self.heredocs = []
 
     def read(self):
@@ -149,9 +166,8 @@ class Reader:
             elif self.substitution():
                 pass
             elif c in "<>" and t.startswith("(", self.i + 1):
-                j = close(t, self.i + 2, ")")
-                self.nested(t[self.i + 2:j])
-                self.add("\ue001")
+                j, _ = self.nested(t, self.i + 2, True)
+                self.add(UNKNOWN)
                 self.i = j + 1
             elif c in "<>" or t.startswith(("&>", "&>>"), self.i):
                 if self.word and self.word.isdigit():
@@ -168,6 +184,9 @@ class Reader:
                 self.i = len(t) if j < 0 else j
             elif c in ";&|()\n":
                 self.end_command()
+                if c == ")" and self.inside and not self.parens and not self.cases:
+                    return self.out
+                self.parens += (c == "(") - (c == ")" and self.parens > 0)
                 self.i += 1
                 if c == "\n" and self.heredocs:
                     self.bodies()
@@ -180,7 +199,7 @@ class Reader:
 
 def unwrap(cmd):
     """앞에 붙은 예약어, 변수, sudo 같은 감싸는 명령을 벗긴다."""
-    words, env = list(cmd.words), list(cmd.env)
+    words, env, piped = list(cmd.words), list(cmd.env), cmd.piped
     while words:
         name = words[0].rsplit("/", 1)[-1]
         if words[0] in KEYWORDS:
@@ -189,6 +208,9 @@ def unwrap(cmd):
             env.append(words.pop(0))
         elif name in WRAPPERS and len(words) > 1:
             rest = words[1:]
+            if name == "command" and rest[0] in ("-v", "-V"):
+                break  # 어디 있는지만 묻는다
+            piped = piped or name == "xargs"
             while rest and rest[0].startswith("-"):
                 o = rest.pop(0)
                 if o == "--":
@@ -202,15 +224,17 @@ def unwrap(cmd):
             words = rest
         else:
             break
-    return Command(words, env, cmd.writes, cmd.reads, cmd.stdin)
+    return Command(words, env, cmd.writes, cmd.reads, cmd.stdin, piped)
 
 
 def parse(text, depth=0):
     """실행되는 순서대로 Command 목록을 돌려준다. bash -c와 eval 안쪽도 나눈다."""
-    if depth > DEPTH:
-        return []
+    return expand(Reader(text, depth).read(), depth) if depth <= DEPTH else []
+
+
+def expand(commands, depth=0):
     out = []
-    for cmd in map(unwrap, Reader(text, depth).read()):
+    for cmd in map(unwrap, commands):
         out.append(cmd)
         if cmd.name in SHELLS:
             script = next((cmd.words[i + 1] for i, w in enumerate(cmd.words[:-1]) if re.fullmatch(r"-[a-z]*c", w)), cmd.stdin)

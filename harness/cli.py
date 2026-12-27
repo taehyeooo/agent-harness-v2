@@ -198,7 +198,9 @@ def cmd_guard_install(a):
 
 
 def cmd_guard_uninstall(a):
-    guard_hook.uninstall(a.slug)
+    if failed := guard_hook.uninstall(a.slug):
+        print("검사를 껐지만 훅을 빼지 못한 폴더가 있습니다. 설정 파일에서 harness 훅을 직접 지워 주세요.\n" + "\n".join(failed))
+        return 1
     print(f"실행 전 검사를 껐습니다: {a.slug}")
 
 

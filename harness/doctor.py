@@ -6,7 +6,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from harness import config
+from harness import config, guard_hook
 from harness.store import HarnessError
 
 MIN_CLAUDE = (2, 1, 295)  # 훅의 onFailure 설정이 생긴 버전
@@ -86,6 +86,8 @@ def check_guard():
         return "warn", f"기록을 쓸 수 없습니다. 검사는 동작합니다: {log}"
     if not Path(config.load().get("guard_command", "")).is_file():
         return "fail", "설치된 harness가 없어져 모든 도구 호출이 막힙니다. 다시 설치하거나 harness guard uninstall로 끄세요."
+    if lost := [f for slug in on for f in guard_hook.missing(slug)]:
+        return "fail", "켜 두었는데 훅이 없는 폴더가 있습니다. harness guard install로 다시 넣으세요: " + ", ".join(lost)
     return "ok", ", ".join(on)
 
 
