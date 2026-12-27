@@ -67,14 +67,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     extra = {}
     if task["report_file"]:
         extra["report.md"] = store.read(f"projects/{slug}/{task['report_file']}")["text"]
-    try:
-        tasks.launch(slug, task, run, runner, instructions(task, run), folder, extra)
-    except Exception as e:
-        with tasks.edit(store, slug, tid, "검증 시작 실패") as task:
-            tasks.find_run(task, run["id"])["state"] = "failed"
-        raise HarnessError(f"검증 워커를 시작하지 못했습니다.\n{e}") from e
-    with tasks.edit(store, slug, tid, "검증 실행 중") as task:
-        tasks.find_run(task, run["id"])["state"] = "running"
+    tasks.launch(store, slug, task, run, runner, instructions(task, run), folder, extra)
     return run["id"]
 
 
@@ -216,8 +209,8 @@ def findings_table(findings):
 def problems_text(store, slug, task):
     """수정 요청에 넣을 글. 사용자가 되돌려 보냈으면 그 답을 쓴다."""
     parts = []
-    if task["fix_note"]:
-        parts.append(f"사용자의 답: {task['fix_note']}")
+    if task["request"]["note"]:
+        parts.append(task["request"]["note"])
     if task["verdict"]:
         review = store.read(f"projects/{slug}/{task['verdict']['review']['file']}")
         if failed := [(c["id"], c["evidence"]) for c in review["checks"] if c["result"] == "fail"]:

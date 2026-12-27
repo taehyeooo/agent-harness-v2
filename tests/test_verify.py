@@ -49,7 +49,7 @@ class VerifyCase(TaskCase):
 
     def fix(self):
         """수정 요청을 받은 워커가 새 커밋을 올린 것처럼 만든다."""
-        tasks.retry(self.store, "sample", "T1", self.runner)
+        tasks.deliver(self.store, "sample", "T1", self.runner)
         self.finish()
 
 
@@ -182,16 +182,16 @@ class FixLoopTest(VerifyCase):
         t = self.task()
         self.assertEqual((t["status"], t["fix_rounds"], t["verdict"]["grade"]), ("running", 1, "red"))
         handle = config.workers()["sample/T1/run-1"]["handle"]
-        tasks.retry(self.store, "sample", "T1", self.runner)
+        tasks.deliver(self.store, "sample", "T1", self.runner)
         sent = self.runner._load(handle)["sent"][0]
         self.assertIn("중복", sent)
         self.assertIn("S2", sent)
         with self.assertRaises(Refused):
-            tasks.retry(self.store, "sample", "T1", self.runner)
+            tasks.deliver(self.store, "sample", "T1", self.runner)
 
     def test_finish_without_new_commit_is_refused(self):
         self.fail()
-        tasks.retry(self.store, "sample", "T1", self.runner)
+        tasks.deliver(self.store, "sample", "T1", self.runner)
         self.runner.set_status(config.workers()["sample/T1/run-1"]["handle"], "finished")
         with self.info(), self.assertRaises(Refused):
             tasks.finish(self.store, "sample", "T1", self.runner, pr=12)
@@ -199,8 +199,8 @@ class FixLoopTest(VerifyCase):
     def test_failed_send_can_be_repeated(self):
         self.fail()
         with mock.patch.object(self.runner, "send", side_effect=HarnessError("x")), self.assertRaises(HarnessError):
-            tasks.retry(self.store, "sample", "T1", self.runner)
-        tasks.retry(self.store, "sample", "T1", self.runner)
+            tasks.deliver(self.store, "sample", "T1", self.runner)
+        tasks.deliver(self.store, "sample", "T1", self.runner)
 
     def test_replaced_worker_gets_findings(self):
         self.fail()
@@ -219,11 +219,12 @@ class FixLoopTest(VerifyCase):
         d = decisions.get(self.store, "sample", t["blocked_by"]["decision"])
         self.assertIsNone(d["answer"])
         with self.assertRaises(Refused):
-            tasks.retry(self.store, "sample", "T1", self.runner)
+            tasks.deliver(self.store, "sample", "T1", self.runner)
         with self.assertRaises(HarnessError):
-            decisions.answer(self.store, "sample", d["id"], "통과", "accept_skip")
-        decisions.answer(self.store, "sample", d["id"], "한 번 더", "extra_round")
-        self.fix()
+            decisions.answer(self.store, "sample", d["id"], "통과", "accept_skip", self.runner)
+        decisions.answer(self.store, "sample", d["id"], "한 번 더", "extra_round", self.runner)
+        self.assertIn("한 번 더", self.runner._load(self.worker("T1", "implement")["handle"])["sent"][-1])
+        self.finish()
         self.fail()
         self.assertEqual((self.task()["status"], self.task()["fix_rounds"]), ("blocked", 4))
 
@@ -231,13 +232,13 @@ class FixLoopTest(VerifyCase):
         self.round(results={"S2": "skip"})
         t = self.task()
         self.assertEqual((t["status"], t["fix_rounds"]), ("blocked", 0))
-        decisions.answer(self.store, "sample", t["blocked_by"]["decision"], "받아들임", "accept_skip")
+        decisions.answer(self.store, "sample", t["blocked_by"]["decision"], "받아들임", "accept_skip", self.runner)
         t = self.task()
         self.assertEqual((t["status"], t["verdict"]["accepted_skips"]), ("passed", ["S2"]))
 
     def test_skip_can_be_verified_again(self):
         self.round(results={"S2": "skip"})
-        decisions.answer(self.store, "sample", self.task()["blocked_by"]["decision"], "다시", "resume")
+        decisions.answer(self.store, "sample", self.task()["blocked_by"]["decision"], "다시", "resume", self.runner)
         self.round()
         self.assertEqual(self.task()["status"], "passed")
 
@@ -245,8 +246,7 @@ class FixLoopTest(VerifyCase):
         self.round()
         did = decisions.ask(self.store, "sample", decisions.simple(
             "병합할까", "검증 통과", "없음", [("병합", "합친다", "green"), ("다시", "고친다", "green")], "통과했다"), "T1")
-        decisions.answer(self.store, "sample", did, "이름을 바꿔 주세요", "reject")
-        tasks.retry(self.store, "sample", "T1", self.runner)
+        decisions.answer(self.store, "sample", did, "이름을 바꿔 주세요", "reject", self.runner)
         sent = self.runner._load(config.workers()["sample/T1/run-1"]["handle"])["sent"][0]
         self.assertIn("이름을 바꿔 주세요", sent)
 

@@ -13,7 +13,7 @@
 
 {{scenarios}}
 
-## 참고 문서
+{{context}}## 참고 문서
 {{references}}
 
 {{common}}

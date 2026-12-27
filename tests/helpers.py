@@ -30,7 +30,7 @@ class TempCase(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester@example.com",
             "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester@example.com",
-            "PYTHONPATH": str(ROOT),
+            "PYTHONPATH": str(ROOT), "AGENT_HARNESS_RUNNER": "fake",
         })
         patch.start()
         self.addCleanup(patch.stop)

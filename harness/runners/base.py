@@ -7,7 +7,7 @@ class Runner(ABC):
 
     @abstractmethod
     def prepare(self, repo, name, branch, base):
-        """세션 없이 작업 폴더만 만들고 경로를 돌려준다."""
+        """세션 없이 작업 폴더만 만들고 경로를 돌려준다. 브랜치가 이미 있으면 그대로 펼친다."""
 
     @abstractmethod
     def start(self, path, brief, title, agent):
@@ -31,4 +31,4 @@ class Runner(ABC):
 
     @abstractmethod
     def remove(self, repo, path):
-        """작업 폴더를 지운다. 커밋하지 않은 변경이 있으면 오류를 낸다."""
+        """작업 폴더를 지우고 브랜치는 남긴다. 커밋하지 않은 변경이 있으면 오류를 낸다."""

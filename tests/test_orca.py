@@ -10,7 +10,7 @@ class OrcaTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.reply = {}
-        self.runner = OrcaRunner(call=self.call)
+        self.runner = OrcaRunner(call=self.call, wait=0)
 
     def call(self, *args):
         self.calls.append(args)
@@ -45,19 +45,42 @@ class OrcaTest(unittest.TestCase):
         with self.assertRaises(HarnessError):
             self.runner.start("/w", "b", "t", "claude")
 
+    def test_start_error_keeps_nothing_hidden(self):
+        self.reply = {"failedStage": "agent_readiness", "dispatchId": "ctx_3"}
+        with self.assertRaises(HarnessError):
+            self.runner.start("/w", "b", "t", "claude")
+        self.assertIn(("orchestration", "worker-stop", "--dispatch", "ctx_3"), self.calls)
+
     def test_stop_needs_proof(self):
-        for state, expected in (("stopped", True), ("stop_unknown", False), ("succeeded", True)):
-            self.reply = {"state": state}
-            with self.subTest(state):
+        cases = [("stopped", "exited", True), ("stopped", "live", False), ("succeeded", "live", False),
+                 ("succeeded", "exited", True), ("ready", "exited", False), ("abandoned", "unverifiable", False)]
+        for state, liveness, expected in cases:
+            self.reply = {"state": state, "liveness": liveness}
+            with self.subTest((state, liveness)):
                 self.assertIs(self.runner.stop("ctx_1"), expected)
+
+    def test_stop_releases_settled_session(self):
+        self.reply = {"state": "succeeded", "liveness": "exited", "alreadySettled": True}
+        self.assertTrue(self.runner.stop("ctx_1"))
+        self.assertIn("worker-release", [c[1] for c in self.calls])
+
+    def test_find_reads_every_page(self):
+        pages = [{"workers": [{"dispatchId": "a", "workspace": "r::/other", "liveness": "live"}], "nextCursor": "n"},
+                 {"workers": [{"dispatchId": "b", "workspace": "r::/w", "state": "stopped", "liveness": "exited"},
+                              {"dispatchId": "c", "workspace": "r::/w", "state": "ready", "liveness": "live"}]}]
+        runner = OrcaRunner(wait=0, call=lambda *a: pages[1 if "--cursor" in a else 0])
+        self.assertEqual(runner.find("/w"), "c")
+        self.assertIsNone(runner.find("/x"))
 
     def test_cleanup_never_forces(self):
         self.runner.remove("/repo", "/w")
         self.assertNotIn("--force", self.calls[-1])
+        self.assertNotIn("--delete-branch", self.calls[-1])
 
     def test_bad_output(self):
         from harness.runners import orca
-        for out, code in (("not json", 0), (json.dumps({"ok": False, "error": {"message": "x"}}), 1), ("[]", 0)):
+        for out, code in (("not json", 0), (json.dumps({"ok": False, "error": {"message": "x"}}), 1), ("[]", 0),
+                          ('{"ok": true, "result": null}', 0)):
             with mock.patch.object(orca.shutil, "which", return_value="orca"), \
                  mock.patch.object(orca.subprocess, "run", return_value=mock.Mock(stdout=out, stderr="", returncode=code)):
                 with self.subTest(out), self.assertRaises(HarnessError):

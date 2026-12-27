@@ -26,7 +26,8 @@ class FakeRunner(Runner):
 
     def prepare(self, repo, name, branch, base):
         path = Path(repo).parent / "worktrees" / name
-        run_git(repo, "worktree", "add", "-q", "-b", branch, str(path), base)
+        exists = not run_git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False).returncode
+        run_git(repo, "worktree", "add", "-q", *([str(path), branch] if exists else ["-b", branch, str(path), base]))
         return str(path)
 
     def start(self, path, brief, title, agent):

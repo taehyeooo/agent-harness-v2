@@ -1,5 +1,7 @@
 import unittest
+from unittest import mock
 
+from harness import doctor
 from harness.doctor import check_claude, check_remote, version_of
 from tests.helpers import TempCase
 
@@ -28,6 +30,7 @@ class DoctorTest(unittest.TestCase):
 
 class DoctorCliTest(TempCase):
     def test_before_init_fails_with_hint(self):
-        code, out, _ = self.cli("doctor")
+        with mock.patch.object(doctor, "run", return_value=(0, "2.1.295")):  # 진짜 도구를 부르지 않는다
+            code, out, _ = self.cli("doctor")
         self.assertEqual(code, 1)
         self.assertIn("harness init", out)
