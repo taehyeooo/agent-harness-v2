@@ -169,6 +169,8 @@ def next_step(store, slug, t):
         if d["answer"] is None:
             return f"결정 {d['id']}에 답하기: {d['problem']}"
         return f"harness task {'cancel' if d['effect'] == 'cancel' else 'resume'} {slug} {t['id']}"
+    if t["status"] == "running" and t["kind"] == "report":
+        return f"끝나면 harness task finish {slug} {t['id']}"
     return NEXT.get(t["status"], "").format(slug, t["id"])
 
 
