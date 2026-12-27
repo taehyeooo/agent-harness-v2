@@ -5,6 +5,7 @@
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
@@ -37,16 +38,34 @@ class Conflict(Refused):
             + "\n파일마다 남길 쪽을 고르세요: harness sync --resolve <파일> --use local|remote")
 
 
+def run_tree(args, env, seconds):
+    """시간이 넘으면 자식 프로세스까지 끈다. 자식이 남으면 출력이 닫히지 않아 Windows에서 끝없이 기다린다."""
+    group = {} if os.name == "nt" else {"start_new_session": True}
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         encoding="utf-8", errors="replace", env=env, **group)
+    with p:
+        try:
+            out, err = p.communicate(timeout=seconds)
+        except BaseException:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGKILL)
+            p.kill()
+            raise
+    return subprocess.CompletedProcess(args, p.returncode, out, err)
+
+
 def run_git(root, *args, check=True):
     """사람의 입력, 기기의 git 훅, 서명 창을 기다리지 않는다."""
     env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION}
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     try:
-        r = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=off", "-c", "core.autocrlf=false",
-                            "-c", "core.hooksPath=.git/agent-harness-no-hooks", "-c", "commit.gpgsign=false", *args],
-                           capture_output=True, encoding="utf-8", errors="replace", env=env,
-                           stdin=subprocess.DEVNULL, timeout=GIT_SECONDS)
+        r = run_tree(["git", "-C", str(root), "-c", "core.quotepath=off", "-c", "core.autocrlf=false",
+                      "-c", "core.hooksPath=.git/agent-harness-no-hooks", "-c", "commit.gpgsign=false", *args],
+                     env, GIT_SECONDS)
     except subprocess.TimeoutExpired:
         raise HarnessError(f"git {args[0]}이 {GIT_SECONDS}초 안에 끝나지 않았습니다.") from None
     except FileNotFoundError:
