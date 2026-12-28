@@ -20,7 +20,7 @@ KEY_NAME = re.compile(r"(^|_)(KEY|PAT)$")  # 소문자 key와 pat은 반복문�
 SAMPLES = (".env", ".env.local", "id_rsa", "id_ed25519", "server.pem", "server.key")
 READERS = {"cat", "less", "more", "head", "tail", "bat", "strings", "xxd", "od", "hexdump", "base64", "cut", "sort", "uniq", "nl", "tac", "rev", "paste",
            "diff", "column", "fold", "pbcopy", "open", "vim", "nano", "view"}
-SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk", "jq", "yq"}
+SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "gsed", "perl", "awk", "gawk", "jq", "yq"}
 TEXT = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "cat"}
 WRITERS = {"rm", "mv", "cp", "tee", "touch", "truncate", "ln", "mkdir", "rmdir", "install", "rsync", "dd", "chmod", "chown", "unlink"}
 BYPASS = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
@@ -30,17 +30,20 @@ GIT_READ = {"log", "show", "status", "diff", "ls-files", "rev-parse", "rev-list"
 HARNESS_READ = {"status", "doctor", "risk", "report", "--version", "--help", "-h"}
 HARNESS_READ_PAIRS = {("task", "brief"), ("verify", "show"), ("decision", "list"), ("decision", "show"), ("project", "list"),
                       ("guard", "stats"), ("learn", "list")}
+FILTERS = {"grep", "egrep", "fgrep", "rg", "ag"}
 RUNNERS = {"npx", "bunx", "pnpx"}
 PACKAGES = {"eas-cli": "eas", "firebase-tools": "firebase", "netlify-cli": "netlify", "@railway/cli": "railway"}  # 패키지 이름이 도구 이름과 다르다
 RUNNER_PAIRS = {("pnpm", "dlx"), ("yarn", "dlx"), ("npm", "exec"), ("npm", "x"), ("pnpm", "exec"), ("yarn", "exec"), ("bun", "x")}
 GREP_VALUES = {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-j", "-M", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--glob",
                "--iglob", "--type", "--max-count", "--regexp", "--file", "--context", "--after-context", "--before-context"}
-SEARCH_VALUES = {"sed": {"-e", "-f"}, "awk": {"-F", "-v", "-f"}, "gawk": {"-F", "-v", "-f"}, "jq": {"-f", "--indent"}, "yq": set()}
+SEARCH_VALUES = {"sed": {"-e", "-f"}, "gsed": {"-e", "-f"}, "perl": {"-e", "-E"}, "awk": {"-F", "-v", "-f", "-i"}, "gawk": {"-F", "-v", "-f", "-i"}, "jq": {"-f", "--indent"}, "yq": set()}
 SSH_VALUES = {f"-{c}" for c in "bcDEeFIiJLlmOopQRSWw"}
 GIT_GREP_VALUES = {"--max-count", "--max-depth", "--threads", "--context", "--after-context", "--before-context"}
 GH_VALUES = {"-R", "--repo", "-H", "--header", "-q", "--jq", "--hostname", "-b", "--body", "-t", "--title", "--subject", "-F", "--body-file", "-A", "--author-email",
              "--match-head-commit", "-p", "--preview", "--input", "--cache"}
 MERGE_SWITCHES = re.compile(r"-[smrd]+|--(squash|merge|rebase|delete-branch|auto|disable-auto|admin)")  # gh pr merge에서 값을 받지 않는다
+DEPLOY_SWITCHES = re.compile(r"-y|--?(prod|production|yes|force|debug|draft|prerelease|latest|generate-notes|auto-approve|delete)")  # 배포 도구에서 값을 받지 않는다
+IN_PLACE = {"sed": r"-[nErsuza]*[iI].*|--in-place.*", "gsed": r"-[nErsuza]*[iI].*|--in-place.*", "yq": r"-[a-zA-Z]*i|--inplace", "perl": r"-[a-zA-Z0]*i.*"}
 NAMES_ONLY = {"-q": "quiet", "-c": "count", "-l": "files-with-matches", "-L": "files-without-match", "--name-only": "files-with-matches"}
 DOCKER_VALUES = {"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index"}
 COMMON_VALUES = {"--token", "--access-token", "--auth-token", "--api-key", "--password", "--registry"}
@@ -90,10 +93,11 @@ REASONS = {
     "harness-files": "하네스 설정과 상태, 검사가 들어 있는 설정 파일은 harness 명령으로만 바꿉니다. 다른 설정이면 사용자에게 부탁하세요.",
     "uninstall": "검사를 끄는 것은 사용자가 터미널에서 직접 합니다.",
     "worker-harness": "워커는 하네스 상태를 바꾸지 않습니다. 결과를 보고하고 끝내면 매니저가 기록합니다.",
+    "secret-edit": "비밀값 파일을 고치는 명령입니다.",
     "deploy": "운영 배포로 보입니다.",
     "paid": "유료 서비스로 보입니다.",
 }
-ASK = {"deploy", "paid"}
+ASK = {"secret-edit", "deploy", "paid"}
 
 
 @dataclass
@@ -153,12 +157,29 @@ def shows_content(sub, args):
     return sub != "log" and not {"--stat", "--numstat", "--shortstat", "--raw", "--no-patch", "-s"} & opts
 
 
-def asks_help(args, i, merge):
-    """args[i]의 --help가 정말 도움말인지. 앞 단어가 값을 받는 옵션일 수 있으면 아니라고 본다."""
+def git_excluded(text):
+    return text.startswith((":!", ":^")) or bool(re.match(r":\([^)]*exclude", text))
+
+
+def edits_in_place(name, args):
+    """파일을 고치기만 하고 내용을 화면에 내지 않는지."""
+    if any("/dev/" in a for a in args):
+        return False
+    if name in ("awk", "gawk"):
+        return ("-i", "inplace") in zip(args, args[1:])
+    if name not in IN_PLACE:
+        return False
+    skip = SEARCH_VALUES.get(name, set())
+    return any(re.fullmatch(IN_PLACE[name], a) and (not i or args[i - 1] not in skip) for i, a in enumerate(args))
+
+
+def asks_help(args, i, switches):
+    """args[i]의 --help나 --dry-run이 정말 그 옵션인지. switches는 값을 받지 않는 옵션이다. 앞 단어가 값을 받는 옵션일 수 있으면 아니라고 본다."""
     before = args[i - 1] if i else ""
     if any(a.startswith("--help=") for a in args):
         return False
-    return bool(merge and MERGE_SWITCHES.fullmatch(before)) or not (before.startswith("-") or re.search(rf"[${{*?\[{UNKNOWN}{CURRENT}]", before))
+    alone = bool(switches and switches.fullmatch(before)) or before.startswith("--") and "=" in before
+    return not (before.startswith("-") and not alone or re.search(rf"[${{*?\[{UNKNOWN}{CURRENT}]", before))
 
 
 def split_values(args, takes):
@@ -281,8 +302,15 @@ class Scan:
             return
         words = through_runner(cmd.words)
         name, args = words[0].rsplit("/", 1)[-1], words[1:]
-        if self.secret(name, args + (self.found.get(cmd.level, []) if cmd.piped else [])):
-            yield "secret"
+        given = args + (self.found.get(cmd.level, []) if cmd.piped else [])
+        if self.secret(name, given):
+            yield "secret-edit" if edits_in_place(name, given) else "secret"
+        if names := self.names(name, args, cmd.after):
+            self.found[cmd.level] = self.found.get(cmd.level, []) + names
+        elif cmd.after and name in FILTERS and any(re.fullmatch(r"-[a-zA-Z]*v[a-zA-Z]*|--invert-match", a) for a in args):
+            self.found[cmd.level] = [f for f in self.found.get(cmd.level, []) if not any(secret_file(a.strip("^$" + QUOTED)) for a in args)]
+        if name == "read" and args and self.found.get(cmd.level):  # ls .env* | while read f
+            self.vars[args[-1]] = self.found[cmd.level][0]
         if name not in TEXT and (BYPASS & {a.split("=")[0] for a in args} or "--permission-mode=bypassPermissions" in args
                                  or ("--permission-mode" in args and "bypassPermissions" in args)):
             yield "bypass"
@@ -304,6 +332,9 @@ class Scan:
             yield from self.find(args, cmd.level)
         elif name == "for" and args:
             self.loops.add(args[0])
+            self.vars.pop(args[0], None)
+            if hidden := [a for a in args[2:] if secret_file(self.value(a))]:
+                self.vars[args[0]] = self.value(hidden[0])
         elif name in ("ssh", "docker", "kubectl"):
             yield from self.remote(name, args, cmd.stdin)
         yield from self.money(name, [name, *args], words)
@@ -350,8 +381,8 @@ class Scan:
                 rest = rest[1:]
             inner = expand([Command(rest, stdin=stdin)], 1)
         for c in inner:
-            yield from (r for r in Scan(self.ctx).rules(c) if r in ("secret", "deploy", "paid"))
-            if name == "ssh" and c.words and not {"--dry-run", "--help"} & set(c.words):
+            yield from (r for r in Scan(self.ctx).rules(c) if r in ("secret", "secret-edit", "deploy", "paid"))
+            if name == "ssh" and c.words and not only_looks(c.name, c.words[1:], {"--dry-run", "--help"}):
                 script = c.words[1] if c.name in SHELLS and len(c.words) > 1 else c.words[0]
                 if (c.name == "systemctl" and {"start", "stop", "restart", "reload"} & set(c.words)
                         or c.words[0].startswith("docker") and "compose" in " ".join(c.words[:2]) and {"up", "down", "restart"} & set(c.words)
@@ -372,9 +403,11 @@ class Scan:
         if name in READERS:
             if name == "open" and "-R" in args:  # Finder에서 위치만 보여 준다
                 return False
-            return any(secret_file(a) for a in args)
+            return any(secret_file(self.value(a)) for a in args)
         if name in SEARCHERS:
-            edits = name in ("sed", "awk", "gawk", "jq", "yq")
+            edits = name not in ("grep", "egrep", "fgrep", "rg", "ag")
+            if name == "perl" and not any(re.match(r"-[a-zA-Z0]*[pn]", a) for a in args):
+                return False  # 파일을 한 줄씩 읽는 옵션이 없으면 스크립트를 부르는 것이다
             quiet = "qcl" if name in ("rg", "ag") else "qclL"  # rg의 -L은 링크를 따라가는 옵션이다
             if not edits and any(re.fullmatch(rf"-[a-zA-Z]*[{quiet}][a-zA-Z]*|--(quiet|count|files|files-with(out)?-match(es)?)", a) for a in args):
                 return False
@@ -383,8 +416,27 @@ class Scan:
             plain, values = split_values(args, SEARCH_VALUES.get(name, GREP_VALUES))
             given = any(o[-1] in "ef" and not o.startswith("--") or o in ("--regexp", "--file") for o, _ in values)
             globs = [v for o, v in values if o in ("-g", "--glob", "--iglob", "--include") and not v.startswith("!")]
-            return any(secret_file(a) for a in plain[0 if given else 1:] + globs)
+            return any(secret_file(self.value(a)) for a in plain[0 if given else 1:] + globs)
         return False
+
+    def names(self, name, args, after):
+        """다음 명령에 넘겨줄 이름 가운데 비밀값 파일. ls .env* | xargs cat을 알아본다."""
+        rows = []
+        if name in ("ls", "echo", "printf"):
+            rows = [w for a in args if not a.startswith("-") for w in a.split()]
+        elif name in ("fd", "fdfind"):
+            rows = split_values(args, {"-E", "--exclude", "-t", "--type", "-e", "--extension", "-d", "--max-depth"})[0]
+        elif name == "git" and "ls-files" in args:
+            rows = [a for a in args[args.index("ls-files") + 1:] if not git_excluded(a)]
+        elif name in FILTERS:
+            plain, values = split_values(args, GREP_VALUES)
+            pattern = [v for o, v in values if o in ("-e", "--regexp")]
+            files = plain if pattern else plain[1:]
+            if any(re.fullmatch(r"-[a-zA-Z]*l[a-zA-Z]*|--(files|files-with-matches|name-only)", a) for a in args):
+                rows = files + [v for o, v in values if o in ("-g", "--glob", "--iglob", "--include") and not v.startswith("!")]
+            elif after and not files and not any(re.fullmatch(r"-[a-zA-Z]*[vrRcq][a-zA-Z]*|--(invert-match|recursive|count|quiet)", a) for a in args):
+                rows = [p.strip("^$" + QUOTED) for p in pattern or plain[:1]]  # 앞 명령의 이름 가운데 고른다
+        return [r for r in rows if secret_file(self.value(r))]
 
     def git(self, args):
         folder = self.cwd
@@ -408,7 +460,7 @@ class Scan:
                 yield "secret"
         if sub == "grep" and self.git_grep(args):
             yield "secret"
-        if "--no-verify" in options(args, "mFCct") or (sub == "commit" and any("n" in o for o in shorts(args, "mFCctS"))):
+        if any(o.startswith("--no-veri") for o in options(args, "mFCct")) or (sub == "commit" and any("n" in o for o in shorts(args, "mFCctSu"))):
             yield "bypass"
         if sub in ("switch", "checkout"):
             names = [self.value(a) for a in args if not a.startswith("-")]
@@ -485,7 +537,7 @@ class Scan:
         plain, method, i = [], None, 0
         while i < len(args):
             a = args[i]
-            if (a == "--help" or a == "-h" and plain[:1] != ["auth"]) and asks_help(args, i, plain[:2] == ["pr", "merge"]):  # auth의 -h는 호스트를 받는다
+            if (a == "--help" or a == "-h" and plain[:1] != ["auth"]) and asks_help(args, i, MERGE_SWITCHES if plain[:2] == ["pr", "merge"] else None):  # auth의 -h는 호스트를 받는다
                 return
             if a == "--":
                 plain += args[i + 1:]
@@ -527,13 +579,13 @@ class Scan:
     def money(self, name, words, original):
         """운영 배포와 유료 서비스."""
         args = words[1:]
-        if {"--dry-run", "--dryrun", "--help"} & set(args) or any(re.match(r"--dry-run=(?!none)", a) for a in args) or (name == "make" and "-n" in args):
+        if only_looks(name, args, {"--dry-run", "--dryrun", "--help"}) or (name == "make" and "-n" in args):
             return
         plain = positional(words)[1:]
         for rule, own in (("deploy", self.ctx.deploy), ("paid", self.ctx.paid)):
             if any(matches(w, want) for text in own for want in registered(text) for w in (original, words)):
                 yield rule
-        if "-h" in args:  # 등록한 스크립트에서는 호스트를 받는 옵션일 수 있어 위에서 먼저 본다
+        if name != "rsync" and only_looks(name, args, {"-h"}):  # rsync의 -h는 크기를 읽기 쉽게 보여 준다. 등록한 스크립트에서는 호스트를 받는 옵션일 수 있어 위에서 먼저 본다
             return
         down = name == "aws" and plain[:2] == ["s3", "sync"] and plain[2:] and plain[2].startswith("s3://") and not any(
             p.startswith(("s3://", UNKNOWN, "$")) for p in plain[3:])
@@ -553,6 +605,16 @@ class Scan:
             yield "deploy"
         if name in ("scp", "rsync") and plain and re.match(r"[^/\s]+:", plain[-1]):
             yield "deploy"
+
+
+def only_looks(name, args, flags):
+    """도움말이나 연습 실행이라 배포하지 않는지. gh release create v1 --notes --help는 정말 배포한다."""
+    for i, a in enumerate(args):
+        if a in flags or "--dry-run" in flags and re.match(r"--dry-run=(?!none)", a):
+            known = name == "rsync" and args[i - 1] not in VALUES["rsync"] or name in ("npm", "pnpm", "yarn", "bun") and args[i - 1] == "--"
+            if i and known or asks_help(args, i, DEPLOY_SWITCHES):
+                return True
+    return False
 
 
 def jq_files(args):
@@ -582,7 +644,7 @@ def shorts(args, takes_value):
             letters = ""
             for i, c in enumerate(a[1:]):
                 if c in takes_value:
-                    skip = i == len(a) - 2 and c != "S"
+                    skip = i == len(a) - 2 and c not in "Su"  # 값을 붙여서만 받는다
                     break
                 letters += c
             out.append(letters)

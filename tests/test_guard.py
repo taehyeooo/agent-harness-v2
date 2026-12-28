@@ -231,6 +231,49 @@ class TableTest(unittest.TestCase):
         self.check("ask", ["gh workflow run deploy.yml -r --help", "gh workflow run deploy.yml --ref --help"], branch="main")
         self.check("allow", ["gh api -X=GET repos/o/r/pulls/3/merge", "gh workflow run deploy.yml --help"], branch="main")
 
+    def test_help_as_a_value_still_deploys(self):
+        self.check("ask", [
+            "gh release create v1 --notes --help", "gh release create v1 -n --help", "gh release create v1 --notes -h", "gh release create v1 -F --help",
+            "gh release create v1 --title --dry-run", 'gh release create v1 "$X" --help', "gh release create v1 --help --help=false",
+            "vercel deploy --prod --message --help", "aws s3 sync dist s3://b --exclude --dryrun", "npm publish --tag --dry-run", "kubectl apply -f --help",
+            "rsync -avz -h dist/ me@h:/srv", "rsync -avz dist/ me@h:/srv --exclude --dry-run", "./deploy.sh --env --help", "acme upgrade --plan --help",
+            "ssh h './deploy.sh --env --dry-run'", "kubectl apply --dry-run=none -f x"])
+        self.check("allow", [
+            "gh release create --help", "gh release create v1 --notes x --help", "gh release create v1 --notes=x --help", "gh release create v1 --draft --help",
+            "vercel --prod --help", "vercel deploy --prod -y --help", "terraform apply -auto-approve --help", "npm publish --access public --dry-run",
+            "npm run deploy -- --help", "rsync -avz --dry-run dist/ me@h:/srv", "aws s3 sync dist s3://b --delete --dryrun", "./deploy.sh prod --help",
+            "helm upgrade -h", "ssh h './deploy.sh --dry-run'"])
+
+    def test_commit_options_with_attached_value(self):
+        self.check("allow", ["git commit -uno -m x", "git commit -m x -uno", "git commit -auno -m x", "git commit -unormal -m x", "git commit --untracked-files=no -m x",
+                             "git commit -Snamae -m x", "git status -uno"])
+        self.check("deny", ["git commit -uno -n -m x", "git commit -nuno -m x", "git commit -u -n -m x", "git commit -an -uno -m x", "git commit --no-verif -m x"])
+
+    def test_editing_a_secret_file_is_asked(self):
+        self.check("ask", [
+            "sed -i 's/A=.*/A=b/' .env", "sed -i '' 's/A=.*/A=b/' .env.local", "sed -i.bak s/a/b/ .env", "sed -Ei s/a/b/ .env", "sed -E -i '' s/a/b/ app/.env",
+            "sed -i -e s/a/b/ .env", "sed --in-place s/a/b/ .env", "sed --in-place=.bak s/a/b/ .env", "gsed -i s/a/b/ .env", "perl -pi -e s/a/b/ .env",
+            "perl -i -pe s/a/b/ .env", "yq -i .a=1 secrets/server.key", "awk -i inplace '{print}' .env", "sudo sed -i s/a/b/ .env",
+            "find . -name .env -exec sed -i s/a/b/ {} +", "ls .env* | xargs sed -i s/a/b/", "ssh h 'sed -i s/a/b/ /srv/.env'"])
+        self.check("deny", [
+            "sed s/a/b/ .env", "sed -n p .env", "sed -e s/a/i/ .env", "sed -n -e -i .env", "sed -i 's/a/b/w /dev/stdout' .env", "sed -i s/a/b/ .env && cat .env",
+            "perl -pe s/a/b/ .env", "perl -ne print .env", "sed -i s/a/b/ /state/projects/a.json", "awk '{print}' .env"])
+        self.check("allow", ["sed -i s/a/b/ .env.example", "sed -i s/.env/x/ README.md", "perl -i -pe s/a/b/ a.txt", "perl scripts/x.pl .env"])
+        self.check("deny", ["sed -i s/a/b/ .env"], worker=True)
+
+    def test_names_passed_to_a_reader(self):
+        self.check("deny", [
+            "ls .env* | xargs cat", "ls -a .env .env.local | xargs cat", "ls .env* | head -1 | xargs cat", "ls .env* | xargs -I{} cat {}", "ls .env* | xargs grep KEY",
+            "echo .env | xargs cat", "echo 'a.txt .env' | xargs head", "printf '%s\\n' .env | xargs cat", "ls -a | grep .env | xargs cat", "ls -a | grep '^.env$' | xargs cat",
+            "ls -a | grep -e .env | xargs cat", "ls -a | grep '\\\\.env' | xargs cat", "git ls-files .env | xargs cat", "rg --files -g '.env*' | xargs cat", "grep -l KEY .env | xargs cat", "fd -H .env | xargs cat",
+            "ls .env* | grep -v example | xargs cat", 'for f in .env*; do cat "$f"; done', "for f in a.txt .env; do cat $f; done", 'ls .env* | while read f; do cat "$f"; done',
+            'ls .env* | while read -r f; do cat "$f"; done', "F=.env; cat $F", "F=.env; grep KEY $F"])
+        self.check("allow", [
+            "ls .env*", "ls .env* | wc -l", "ls .env* | xargs ls -la", "ls .env* | xargs grep -l KEY", "ls .env.example | xargs cat", "ls *.ts | xargs cat",
+            "ls .env*; ls *.ts | xargs cat", "ls .env* && echo a.txt | xargs cat", "ls -a | grep -v .env | xargs cat", "ls .env* a | grep -v .env | xargs cat",
+            "grep -rl .env src | xargs cat", "grep -rl foo . --exclude .env | xargs cat", "fd ts -E .env | xargs cat", "git ls-files ':!.env' | xargs cat",
+            "echo .env >> .gitignore", 'for f in .env*; do echo "$f"; done', 'for f in .env; do ls $f; done; for f in a.txt; do cat "$f"; done', "F=a.txt; cat $F"])
+
     def test_git_grep_shows_what_is_in_the_file(self):
         self.check("deny", [
             "git grep KEY .env", "git grep KEY -- .env", "git grep -n KEY -- app/.env.local", "git grep -e KEY .env", "git grep -eKEY .env", "git grep -neKEYl .env", "git grep -ne KEY -- .env",
