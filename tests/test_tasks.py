@@ -93,6 +93,25 @@ class AddTest(TaskCase):
                 self.add(**case)
         self.assertEqual(tasks.all_tasks(self.store), [])
 
+    def test_agent_without_a_guard_gets_no_work(self):
+        with self.assertRaises(Refused):
+            self.add(agent="codex")
+        self.add()
+        with config.edit() as data:
+            data["default_agent"] = "codex"
+        with self.assertRaises(Refused):
+            self.start()
+        self.assertEqual((self.task()["status"], self.task()["runs"]), ("todo", []))
+
+    def test_refused_agent_does_not_stop_the_old_worker(self):
+        self.add()
+        self.start()
+        with config.edit() as data:
+            data["default_agent"] = "codex"
+        with self.assertRaises(Refused):
+            self.start(replace=True)
+        self.assertEqual(self.runner.status(self.worker()["handle"]), "working")
+
     def test_docs_task_can_skip_scenarios_with_reason(self):
         self.add(scenarios=[], no_scenario_reason="문서만 고친다")
 

@@ -424,7 +424,7 @@ def build_parser():
     p = task_command("start", cmd_verify_start, "검증 워커를 띄운다")
     p.add_argument("--replace", action="store_true", help="하던 검증을 버리고 새로 시작한다")
     p.add_argument("--gone", action="store_true", help="예전 워커가 없다는 것을 직접 확인했다")
-    p.add_argument("--agent", choices=tasks.AGENTS, help="검증할 에이전트")
+    p.add_argument("--agent", help="검증할 에이전트")
     p = task_command("record", cmd_verify_record, "검증 결과를 검사하고 판정한다")
     p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
     task_command("show", cmd_verify_show, "검증 결과를 보여 준다")
