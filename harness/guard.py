@@ -37,6 +37,9 @@ GREP_VALUES = {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-j", "-M",
                "--iglob", "--type", "--max-count", "--regexp", "--file", "--context", "--after-context", "--before-context"}
 SEARCH_VALUES = {"sed": {"-e", "-f"}, "awk": {"-F", "-v", "-f"}, "gawk": {"-F", "-v", "-f"}, "jq": {"-f", "--indent"}, "yq": set()}
 SSH_VALUES = {f"-{c}" for c in "bcDEeFIiJLlmOopQRSWw"}
+GIT_GREP_VALUES = {"-A", "-B", "-C", "-e", "-f", "-m", "--max-count", "--max-depth", "--threads", "--context", "--after-context", "--before-context"}
+GH_VALUES = {"-R", "--repo", "-H", "--header", "-q", "--jq", "--hostname", "-b", "--body", "-t", "--title", "--subject", "-F", "--body-file", "-A", "--author-email",
+             "--match-head-commit"}
 DOCKER_VALUES = {"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index"}
 COMMON_VALUES = {"--token", "--access-token", "--auth-token", "--api-key", "--password", "--registry"}
 VALUES = {  # 다음 단어를 값으로 받는 옵션
@@ -124,6 +127,13 @@ def _secret_file(path):
     if re.search(r"[*?\[]", name) and len(re.sub(r"[*?\[\]]", "", name)) > 2 and any(fnmatchcase(s, name) for s in SAMPLES):
         return True
     return any(fnmatchcase(name, p) for p in SECRET_FILES) or any(fnmatchcase("/" + path, p) for p in SECRET_PATHS)
+
+
+def git_secret(text):
+    """git에 준 경로나 HEAD:경로가 비밀값 파일인지. :!와 :(exclude)는 빼라는 뜻이다."""
+    if m := re.match(r":\(([^)]*)\)", text):
+        return "exclude" not in m[1].split(",") and secret_file(text[m.end():])
+    return not text.startswith((":!", ":^")) and secret_file(text.split(":", 1)[-1])
 
 
 def split_values(args, takes):
@@ -364,11 +374,15 @@ class Scan:
         if not args:
             return
         sub, args = args[0], args[1:]
+        if args[:1] == ["--help"] or args == ["-h"]:
+            return
         if self.closed(folder) and sub not in GIT_READ:
             yield "harness-files"
         if sub in GIT_SHOW and not {"--stat", "--name-only", "--name-status", "--quiet", "--numstat", "--shortstat"} & set(args) and (sub != "log" or {"-p", "--patch"} & set(args)):
-            if any(secret_file(a.split(":", 1)[-1]) for a in args if not a.startswith(("-", ":!", ":^", ":("))):
+            if any(map(git_secret, (a for a in args if not a.startswith("-")))):
                 yield "secret"
+        if sub == "grep" and self.git_grep(args):
+            yield "secret"
         if "--no-verify" in options(args, "mFCct") or (sub == "commit" and any("n" in o for o in shorts(args, "mFCctS"))):
             yield "bypass"
         if sub in ("switch", "checkout"):
@@ -389,6 +403,15 @@ class Scan:
             yield "protected-push"
         if sub == "push" and any(a in ("heroku", "production", "dokku") for a in args[:3]):
             yield "deploy"
+
+    def git_grep(self, args):
+        """추적하는 비밀값 파일의 내용을 보여 주는 검색. 파일 이름이나 개수만 보여 주면 아니다."""
+        shown = args[:args.index("--")] if "--" in args else args
+        if any(re.fullmatch(r"-[^-efABCm]*[qclL][a-zA-Z]*|--(quiet|count|name-only|files-with(out)?-match(es)?)", a) for a in shown):
+            return False
+        plain, values = split_values(args, GIT_GREP_VALUES)
+        given = any(o[-1] in "ef" and not o.startswith("--") for o, _ in values) or any(re.match(r"-[^-efABCm]*[ef].", a) for a in shown)
+        return any(map(git_secret, plain[0 if given else 1:]))
 
     def protected_push(self, args, folder):
         flags, names, args = set(), [], list(args)
@@ -419,7 +442,12 @@ class Scan:
         plain, method, i = [], None, 0
         while i < len(args):
             a = args[i]
-            if a in ("-R", "--repo", "-H", "--header", "-q", "--jq", "--hostname", "-b", "--body", "-t", "--title", "-F", "--body-file") and plain[:1] != ["auth"]:
+            if a == "--help" or a == "-h" and plain[:1] != ["auth"]:  # auth의 -h는 호스트를 받는다
+                return
+            if a == "--":
+                plain += args[i + 1:]
+                break
+            if a in GH_VALUES and plain[:1] != ["auth"]:
                 i += 1
             elif a in ("-X", "--method"):
                 i += 1
@@ -448,7 +476,7 @@ class Scan:
 
     def harness(self, args):
         pair = tuple(a for a in args if not a.startswith("-"))[:2]
-        if pair == ("guard", "uninstall"):
+        if pair == ("guard", "uninstall") and not {"--help", "-h"} & set(args):
             yield "uninstall"
         if self.ctx.worker and args and args[0] not in HARNESS_READ and pair not in HARNESS_READ_PAIRS and "--help" not in args:
             yield "worker-harness"

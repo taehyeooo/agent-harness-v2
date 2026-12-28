@@ -216,6 +216,27 @@ class TableTest(unittest.TestCase):
         self.check("allow", ["rg --files -g '.env*'", "rg --files --hidden -g '.env*' .", "grep -rL --include=.env KEY .", "git diff --quiet .env"])
         self.check("deny", ["rg -L -g .env KEY", "git diff .env"])
 
+    def test_help_does_not_do_the_work(self):
+        self.check("allow", [
+            "gh pr merge --help", "gh pr merge -h", "gh pr merge 3 --squash --help", "gh pr -R o/r merge --help", "gh help pr merge", "gh auth token --help",
+            "gh pr merge --help | head -40", "git push --help", "git push -h", "git commit --help", "harness guard uninstall --help"], branch="main")
+        self.check("deny", [
+            "gh pr merge 3 --subject --help", "gh pr merge 3 -b --help", "gh pr merge 3 --body -h", "gh pr merge 3 -t --help", "gh pr merge 3 -- --help",
+            "gh pr merge 3 --help=false", "gh pr merge --help && gh pr merge 3", "gh pr merge --help; git push origin main", "gh auth token -h github.com",
+            "gh auth status -t -h github.com", "echo --help | xargs gh pr merge 3", "git push origin main -o --help"])
+
+    def test_git_grep_shows_what_is_in_the_file(self):
+        self.check("deny", [
+            "git grep KEY .env", "git grep KEY -- .env", "git grep -n KEY -- app/.env.local", "git grep -e KEY .env", "git grep -eKEY .env", "git grep -neKEYl .env", "git grep -ne KEY -- .env",
+            "git grep -A 3 KEY .env", "git grep -h KEY .env", "git grep KEY HEAD -- .env", "git grep KEY HEAD:.env", "git -C app grep KEY .env", "git grep --cached KEY .env",
+            "git grep --no-index KEY .env", "git grep KEY '.env*'", "git grep KEY ':(top).env'", "git grep KEY ':/.env'", "git grep KEY src .env",
+            "git grep KEY -- .env -l", "git show ':(top).env'", "bash -c 'git grep KEY .env'"])
+        self.check("allow", [
+            "git grep .env", "git grep -n .env src", "git grep -e .env -- README.md", "git grep KEY", "git grep KEY -- '*.ts'", "git grep KEY .env.example",
+            "git grep -l KEY .env", "git grep -L KEY .env", "git grep -c KEY .env", "git grep -q KEY .env", "git grep -nl KEY .env", "git grep -ln KEY .env", "git grep --name-only KEY .env",
+            "git grep --files-with-matches KEY .env", "git grep --count KEY .env", "git grep KEY -- ':!.env'", "git grep KEY -- ':(exclude).env'",
+            "git grep KEY -- . ':^.env'", "git grep -A 3 .env README.md", "echo 'git grep KEY .env'"])
+
     def test_escaped_text_in_open_heredoc(self):
         self.check("allow", [
             "gh pr create --title x --body \"$(cat <<EOF\n- \\`gh pr merge 3\\` 막기\nEOF\n)\"", "cat > n.md <<EOF\n- \\`cat .env 파일\\` 막기\nEOF",
