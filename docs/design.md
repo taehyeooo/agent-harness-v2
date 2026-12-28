@@ -85,6 +85,7 @@ harness/
   report.py       결정 요청과 결과 보고의 글
   checks.py       예약 점검
   shell.py        셸 명령을 조각으로 나누기
+  web.py          curl 같은 HTTP 도구의 인수 읽기
   guard.py        실행 전 검사의 판정
   guard_hook.py   훅 입력과 답, 기록, 설치
   runners/
