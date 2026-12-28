@@ -44,7 +44,10 @@ def project_fields(a):
     for value in fields.values():
         if not all(v.strip() for v in ([value] if isinstance(value, str) else value)):
             raise HarnessError("빈 값은 넣을 수 없습니다. 목록을 비우려면 --clear를 쓰세요.")
-    return {**fields, **{k: [] for k in getattr(a, "clear", None) or []}}
+    clear = getattr(a, "clear", None) or []
+    if both := set(fields) & set(clear):
+        raise HarnessError(f"비우기와 새 값을 함께 쓸 수 없습니다. 새 값만 적으면 목록 전체가 바뀝니다: {', '.join(sorted(both))}")
+    return {**fields, **{k: [] for k in clear}}
 
 
 def set_local_path(slug, path):
