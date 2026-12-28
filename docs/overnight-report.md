@@ -35,13 +35,13 @@ KICKOFF 0단계부터 8단계까지 만들고 모두 초안 PR로 올렸다. 병
 1. PR을 #1부터 순서대로 병합한다. 앞 PR을 병합하면 다음 PR의 기준 브랜치를 main으로 바꾼다.
 2. 병합한 main에서 `pipx install .`로 설치하고 `harness doctor`를 본다.
 3. 연습 레포의 PR 두 개를 병합하고 `harness task done`으로 마무리를 확인한다.
-4. 연습 프로젝트에 실행 전 검사를 켜고 하루 쓴 뒤 `harness guard stats`를 본다.
+4. 연습 프로젝트와 이 레포에 실행 전 검사를 켜고 하루 쓴 뒤 `harness guard stats`를 본다.
 5. 넘기는 날짜를 정하면 [migration.md](migration.md)대로 한다.
 
 ## 내가 정할 것
 
 - 설계 확인. PR #1
-- 결정 7건. [decisions-pending.md](decisions-pending.md)에 있고 모두 추천안대로 해 두었다. 먼저 볼 것은 실행 전 검사를 켤지와 에이전트의 병합을 늘 막을지다.
+- 결정 7건은 2026-12-28에 모두 추천안으로 확정했다. 남은 일은 [decisions-pending.md](decisions-pending.md)에 있다.
 - 연습에서 나온 규칙 초안 1건을 남길지. `harness learn list practice`
 
 ## 레포 밖에 만든 것

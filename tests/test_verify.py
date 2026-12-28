@@ -56,6 +56,17 @@ class VerifyCase(TaskCase):
         self.finish()
 
 
+class VerifyAgentTest(VerifyCase):
+    def test_agent_without_a_guard_does_not_verify(self):
+        with self.assertRaises(Refused):
+            self.verify(agent="codex")
+        with config.edit() as data:
+            data["verify_agent"] = "codex"
+        with self.assertRaises(Refused):
+            self.verify()
+        self.assertIsNone(tasks.last_run(self.task(), "verify"))
+
+
 FINDING = {"severity": "high", "area": "correctness", "location": "a.ts:1", "summary": "중복", "scenario": "두 번 누름"}
 
 

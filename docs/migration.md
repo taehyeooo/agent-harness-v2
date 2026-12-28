@@ -17,7 +17,7 @@
 | 2 | 병합된 main에서 설치함 | `pipx install`로 설치하고 `harness --version` |
 | 3 | 기기 준비가 끝남 | `harness doctor`의 모든 항목이 통과 |
 | 4 | 연습 프로젝트가 병합과 마무리까지 끝남 | `harness report practice` |
-| 5 | 실행 전 검사를 연습 프로젝트에서 켜 봄 | `harness guard install practice`, 하루 쓰고 `harness guard stats` |
+| 5 | 실행 전 검사를 연습 프로젝트와 이 레포에서 켜 봄 | 이 레포도 `harness project add`로 등록한다. 둘에 `harness guard install`, 하루 쓰고 `harness guard stats` |
 
 ## 프로젝트 하나를 넘기는 순서
 

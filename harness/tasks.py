@@ -17,7 +17,7 @@ MOVES = {
     "passed": {"verifying", "running", "done", "blocked"},
     "blocked": {"running", "verifying", "passed", "done"},  # done은 묻는 사이에 병합됐을 때
 }
-AGENTS = ("claude", "codex")
+AGENTS = ("claude",)  # 실행 전 검사가 막을 수 있는 것을 확인한 에이전트만 둔다
 LIVE = {"starting", "running"}
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_.#+-]*")
 FIELDS = {"title": str, "goal": str, "kind": str, "constraints": list, "owned_paths": list, "measures": list,
@@ -70,6 +70,12 @@ def _rows(data, key, keys, prefix):
     return rows
 
 
+def check_agent(agent):
+    if agent not in AGENTS:
+        raise Refused(f"{agent}에는 일을 맡길 수 없습니다. 실행 전 검사를 확인한 에이전트만 씁니다: {', '.join(AGENTS)}")
+    return agent
+
+
 def build(data, project):
     if not isinstance(data, dict):
         raise HarnessError("작업 파일은 JSON 객체여야 합니다.")
@@ -95,8 +101,8 @@ def build(data, project):
     reason = data.get("no_scenario_reason", "").strip()
     if not any(s["kind"] == "문제" for s in scenarios) and not reason:
         raise HarnessError("일부러 만드는 문제 상황이 하나 이상 필요합니다. 뺄 이유가 있으면 no_scenario_reason에 적으세요.")
-    if (agent := data.get("agent")) not in (None, *AGENTS):
-        raise HarnessError(f"agent는 {', '.join(AGENTS)} 중 하나입니다.")
+    if agent := data.get("agent"):
+        check_agent(agent)
     branch = data.get("branch")
     if branch and (not BRANCH.fullmatch(branch) or ".." in branch or branch.endswith((".lock", "/", "."))
                    or branch in ("main", project["base_branch"])):
@@ -358,6 +364,7 @@ def start(store, slug, tid, runner, replace=False, gone=False):
     project = projects.get(store, slug)
     repo = config.local_path(slug)
     task = get(store, slug, tid)
+    agent = check_agent(task["agent"] or config.default_agent())  # 예전 워커를 멈추기 전에 확인한다
     old = last_run(task, "implement")
     if replace:
         if task["status"] != "running" or not old:
@@ -374,7 +381,7 @@ def start(store, slug, tid, runner, replace=False, gone=False):
             raise Refused(f"{tid}는 이미 {task['status']} 상태입니다. 워커를 바꾸려면 --replace를 붙이세요.")
         else:
             move(store, slug, task, "running", "시작")
-        run = new_run(task, "implement", runner, task["agent"] or config.default_agent())
+        run = new_run(task, "implement", runner, agent)
 
     def folder():
         return branch_folder(repo, task["branch"]) or runner.prepare(

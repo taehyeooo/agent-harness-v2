@@ -31,8 +31,7 @@ def instructions(task, run, settled, rules):
 
 
 def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
-    if agent not in (None, *tasks.AGENTS):
-        raise HarnessError(f"agent는 {', '.join(tasks.AGENTS)} 중 하나입니다.")
+    agent = tasks.check_agent(agent or config.verify_agent())
     project, repo, task = projects.get(store, slug), config.local_path(slug), tasks.get(store, slug, tid)
     if task["status"] != "verifying":
         raise Refused(f"검증할 작업이 아닙니다: {task['status']}")
@@ -54,7 +53,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
         if old and old["state"] in tasks.LIVE:
             tasks.last_run(task, "verify")["state"] = "replaced"
         task.update(head=head, verdict=None)
-        run = tasks.new_run(task, "verify", runner, agent or config.verify_agent(), head)
+        run = tasks.new_run(task, "verify", runner, agent, head)
         run["report_file"] = task["report_file"]
         tasks.log(task, f"검증 시작 {run['id']}")
 

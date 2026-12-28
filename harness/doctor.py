@@ -93,7 +93,7 @@ def check_guard():
 
 def check_all():
     jobs = [("git", check_tool, "git", "fail"), ("GitHub CLI", check_gh), ("Claude Code", check_claude),
-            ("Codex", check_tool, "codex", "warn"), ("Orca", check_tool, "orca", "warn")]
+            ("Orca", check_tool, "orca", "warn")]
     with ThreadPoolExecutor() as pool:
         futures = [(name, pool.submit(fn, *args)) for name, fn, *args in jobs]
         state = pool.submit(check_state)
