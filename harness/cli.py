@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from harness import __version__, brief, checks, config, decisions, doctor, guard_hook, learn, projects, report, runners, risk, tasks, verify
+from harness import __version__, brief, checks, config, decisions, doctor, guard_hook, learn, merge, projects, report, runners, risk, tasks, verify
 from harness.store import HarnessError, Refused, Store
 
 MARKS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌"}
@@ -151,6 +151,11 @@ def cmd_task_retry(a):
     print(text or f"수정을 요청했습니다: {a.id}")
 
 
+def cmd_task_merge(a):
+    v = merge.merge(config.open_store(), a.slug, a.id)
+    print(f"병합했습니다: {a.id} {risk.MARKS[v['grade']]} 커밋 {v['head'][:7]}\n다음: harness task done {a.slug} {a.id}")
+
+
 def cmd_task_done(a):
     status, notes = tasks.done(config.open_store(), a.slug, a.id, get_runner(), a.gone)
     print_notes(notes)
@@ -211,6 +216,17 @@ def cmd_guard_uninstall(a):
         print("검사를 껐지만 훅을 빼지 못한 폴더가 있습니다. 설정 파일에서 harness 훅을 직접 지워 주세요.\n" + "\n".join(failed))
         return 1
     print(f"실행 전 검사를 껐습니다: {a.slug}")
+
+
+def cmd_guard_allow_merge(a):
+    merge.allow(config.open_store(), a.slug, a.deploys)
+    print(f"매니저의 병합을 켰습니다: {a.slug}\n검증을 통과한 🟢와 🟠만, 판정한 커밋 그대로 병합합니다."
+          + (" 병합이 곧 운영 배포라서 병합마다 확인 창을 띄웁니다." if a.deploys else "") + f"\n끄려면 harness guard block-merge {a.slug}")
+
+
+def cmd_guard_block_merge(a):
+    merge.block(a.slug)
+    print(f"매니저의 병합을 껐습니다: {a.slug}")
 
 
 def cmd_guard_stats(a):
@@ -319,6 +335,8 @@ def next_step(store, slug, t):
             return f"결정 {d['id']}에 답하기: {d['problem']}"
         return f"harness task {'cancel' if d['effect'] == 'cancel' else 'resume'} {slug} {t['id']}"
     if t["status"] == "passed":
+        if merge.mode(slug) and not merge.refusal(t):
+            return f"harness task merge {slug} {t['id']}로 병합한 뒤 harness task done {slug} {t['id']}"
         what = "보고서를 사용자에게 전달한 뒤" if t["kind"] == "report" else "사용자가 병합한 뒤"
         return f"{what} harness task done {slug} {t['id']}"
     if t["status"] == "verifying":
@@ -425,6 +443,7 @@ def build_parser():
     p.add_argument("--pr", type=int, metavar="번호")
     p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
     task_command("retry", cmd_task_retry, "검증에서 나온 문제를 같은 워커에 보낸다")
+    task_command("merge", cmd_task_merge, "사용자가 켠 프로젝트에서, 검증이 판정한 커밋 그대로 병합한다")
     p = task_command("done", cmd_task_done, "병합된 커밋을 확인하고 마무리한다")
     p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
     p = task_command("cancel", cmd_task_cancel, "작업을 그만두고 정리한다")
@@ -457,6 +476,12 @@ def build_parser():
     for name, fn, text in (("install", cmd_guard_install, "프로젝트의 세션에 검사를 켠다"),
                            ("uninstall", cmd_guard_uninstall, "검사를 끈다")):
         command(group, name, fn, text).add_argument("slug", metavar="프로젝트")
+    p = command(group, "allow-merge", cmd_guard_allow_merge, "매니저의 병합을 켠다. 사용자가 터미널에서 직접 한다")
+    p.add_argument("slug", metavar="프로젝트")
+    how = p.add_mutually_exclusive_group(required=True)
+    how.add_argument("--deploys", action="store_true", help="병합하면 운영에 배포되는 레포다. 병합마다 묻는다")
+    how.add_argument("--no-deploys", action="store_true", help="병합해도 운영에 배포되지 않는 레포다")
+    command(group, "block-merge", cmd_guard_block_merge, "매니저의 병합을 끈다").add_argument("slug", metavar="프로젝트")
     command(group, "stats", cmd_guard_stats, "확인 요청과 막은 횟수를 보여 준다", True)
 
     group = sub.add_parser("decision", help="사용자가 정할 일을 묻고 답을 기록한다").add_subparsers(dest="action", required=True, metavar="동작")

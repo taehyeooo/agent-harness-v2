@@ -108,6 +108,7 @@ REASONS = {
     "merge": "병합은 사용자가 합니다.",
     "harness-files": "하네스 설정과 상태, 검사가 들어 있는 설정 파일은 harness 명령으로만 바꿉니다. 다른 설정이면 사용자에게 부탁하세요.",
     "uninstall": "검사를 끄는 것은 사용자가 터미널에서 직접 합니다.",
+    "allow-merge": "매니저의 병합을 켜는 것은 사용자가 터미널에서 직접 합니다.",
     "worker-harness": "워커는 하네스 상태를 바꾸지 않습니다. 결과를 보고하고 끝내면 매니저가 기록합니다.",
     "secret-edit": "비밀값 파일을 고치는 명령입니다.",
     "deploy": "운영 배포로 보입니다.",
@@ -139,6 +140,7 @@ class Context:
     deploy: list = field(default_factory=list)
     paid: list = field(default_factory=list)
     projects: list = field(default_factory=list)  # 등록된 모든 프로젝트
+    merge_deploys: set = field(default_factory=set)  # 병합하면 운영에 배포되는 프로젝트 이름
 
 
 def secret_name(name):
@@ -763,6 +765,12 @@ class Scan:
         pair = tuple(a for a in args if not a.startswith("-"))[:2]
         if pair == ("guard", "uninstall") and not {"--help", "-h"} & set(args):
             yield "uninstall"
+        if pair == ("guard", "allow-merge") and not {"--help", "-h"} & set(args):
+            yield "allow-merge"
+        if pair == ("task", "merge") and self.ctx.merge_deploys:
+            names = [self.value(a) for a in args]
+            if any(n in self.ctx.merge_deploys or re.search(rf"[{UNKNOWN}{QUOTED}{LISTED}{CURRENT}{{}}]", n) for n in names):
+                yield "deploy"
         if self.ctx.worker and args and args[0] not in HARNESS_READ and pair not in HARNESS_READ_PAIRS and "--help" not in args:
             yield "worker-harness"
 

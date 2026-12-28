@@ -12,7 +12,7 @@
 | B | 워커 실행 방식 | Orca 하나로 시작하고 실행기 경계를 둔다 | 시작, 상태 확인, 메시지, 정리를 모두 명령으로 할 수 있다 |
 | C | 상태 저장 방식 | JSON 파일, 별도의 비공개 상태 레포 | 바뀐 내용을 git에서 바로 읽고, 이 레포를 공개해도 상태가 드러나지 않는다 |
 | D | 실행 전 검사를 켤 때 | 연습 프로젝트에서 하루 쓴 뒤 넓힌다 | 확인 창 횟수를 작은 곳에서 먼저 재고, 잘못 막아도 서비스 작업이 멈추지 않는다 |
-| E | 에이전트의 병합 | 대상 브랜치와 상관없이 모두 막는다 | main 병합은 사용자가 한다는 규칙을 빈틈없이 지킨다 |
+| E | 에이전트의 병합 | 대상 브랜치와 상관없이 막는다. 사용자가 켠 프로젝트에서만 `task merge`를 쓴다 | 기본은 사용자의 병합이다. 판정한 커밋을 병합하는 길 하나만 연다 |
 | F | 위험도 점수 | 처음 숫자를 쓰며 결과를 기록한다 | 어느 PR이 정말 위험했는지 기록이 없다 |
 | G | GitHub의 main 보호 | 레포를 공개할 때 켠다 | 비공개인 동안에는 유료 요금제가 필요하다 |
 | H | Codex | 검사를 만들고 막히는지 확인할 때까지 일을 맡기지 않는다 | 고장 났을 때 통과되는 검사는 있다고 믿게 만들어 더 위험하다 |
@@ -86,6 +86,7 @@ harness/
   checks.py       예약 점검
   shell.py        셸 명령을 조각으로 나누기
   guard.py        실행 전 검사의 판정
+  merge.py        매니저의 병합
   guard_hook.py   훅 입력과 답, 기록, 설치
   runners/
     base.py       실행기 약속
@@ -396,10 +397,12 @@ projects/<slug>/
 | `verify record <slug> <id> [--gone]` | 검증 워커의 작업 폴더에서 결과를 읽어 검사하고 판정한다 | 3 |
 | `verify show <slug> <id>` | 검증 결과를 보여 준다 | 3 |
 | `task retry <slug> <id>` | 지적을 같은 워커에 보낸다. 세 번 고쳤으면 보내지 않고 사용자 결정을 기다린다 | 3 |
+| `task merge <slug> <id>` | 사용자가 켠 프로젝트에서, 검증이 판정한 커밋 그대로 병합한다 | 5 |
 | `task done <slug> <id> [--gone]` | 병합된 head를 판정 head와 비교하고 작업 폴더를 정리한다 | 3 |
 | `risk <slug> <id>` | 점수와 이유를 보여 준다. 점수를 넣는 인수는 없다 | 4 |
 | `guard` | 훅이 부른다. 표준입력으로 도구 호출을 받는다 | 5 |
 | `guard install <slug>`, `guard uninstall <slug>`, `guard stats` | 훅을 넣고 빼고, 확인 창 횟수를 잰다 | 5 |
+| `guard allow-merge <slug> --deploys 또는 --no-deploys`, `guard block-merge <slug>` | 매니저의 병합을 켜고 끈다. 켜는 것은 사용자만 한다 | 5 |
 | `decision ask`, `decision answer`, `decision list` | 작업을 막고, 답을 기록하고, 답에 맞게 푼다 | 2 |
 | `decision show` | 결정 요청 형식으로 보여 준다 | 6 |
 | `learn list`, `learn propose`, `learn answer`, `learn applied` | 규칙 후보를 보고, 초안을 만들고, 승인 여부와 문서 반영을 기록한다 | 6 |
@@ -558,7 +561,7 @@ projects/<slug>/
 | 금지 | 보호 브랜치 강제 push와 삭제 | 대상이 보호 브랜치인 `--force`, `--force-with-lease`, `+main`, `:main` |
 | 금지 | 보호 브랜치 병합 | `gh pr merge`, 병합 API, 보호 브랜치로 바로 push |
 | 금지 | 하네스 설정과 상태 직접 수정 | `~/.config/agent-harness/`, 상태 폴더, 훅이 든 설정 파일에 쓰기 |
-| 금지 | 검사 끄기 | `harness guard uninstall`. 사용자가 터미널에서 직접 한다 |
+| 금지 | 검사 끄기와 병합 켜기 | `harness guard uninstall`, `harness guard allow-merge`. 사용자가 터미널에서 직접 한다 |
 | 금지 | 워커의 하네스 상태 변경 | 워커 세션의 `task`, `verify`, `decision answer`, `learn answer`, `guard install` 명령 |
 | 질문 | 운영 배포 | 프로젝트의 `deploy_commands`와 잘 알려진 배포 명령. GitHub의 배포 승인, 배포와 릴리스 만들기 API도 본다. 워크플로 실행은 이름이나 입력에 배포를 뜻하는 단어가 있을 때 묻는다 |
 | 질문 | 비밀값 파일 고치기 | `sed -i`, `perl -i`처럼 `.env`를 그 자리에서 고치는 명령. 내용을 화면에 내면 금지다 |
@@ -575,7 +578,16 @@ projects/<slug>/
 - 다른 프로젝트의 `project.json`이 깨졌으면 그 프로젝트만 건너뛰고 `doctor`가 알린다. 상관없는 세션까지 막지 않는다. 시작한 폴더의 프로젝트가 깨졌으면 막는다.
 - 규칙은 더하기만 한다. 다른 레포를 적어도 시작한 폴더의 규칙은 빠지지 않는다.
 
-main 병합은 CLAUDE.md에 따라 금지로 둔다. 자동 병합은 관찰 기간 기록을 본 뒤 사용자가 켜기로 할 때 따로 설계한다.
+### 매니저의 병합
+
+기본은 금지다. 사용자가 터미널에서 `guard allow-merge`로 켠 프로젝트에서만 매니저가 `harness task merge`로 병합한다. `gh pr merge`와 병합 API는 켠 뒤에도 막는다. 조건을 확인하는 길을 하나로 두기 위해서다.
+
+- 설정은 레포 밖 사용자 설정의 `merge_projects`에 있다. 기기마다 따로 켠다. 실행 전 검사가 꺼진 프로젝트에서는 켤 수 없고, 검사를 끄면 함께 꺼진다.
+- 작업이 `passed`이고 최종 판정이 🟢나 🟠여야 한다. 🔴, 판정 없음, 확인하지 못한 검사를 받아들인 작업은 사용자가 병합한다.
+- 지금 PR의 커밋이 판정한 커밋과 같아야 한다. 확인한 뒤에 올라온 커밋은 GitHub이 `--match-head-commit`으로 거절한다.
+- 워커는 켜져 있어도 병합하지 못한다. 실행 전 검사와 명령이 각각 막는다.
+- 병합하면 운영에 배포되는 레포는 `--deploys`로 켠다. 병합마다 확인 창을 띄운다. 켤 때 둘 중 하나를 꼭 고르게 한다.
+- CI 결과는 조건에 넣지 않았다. 레포의 필수 검사로 정해 두면 GitHub이 막는다.
 
 ### 누가 부르느냐
 

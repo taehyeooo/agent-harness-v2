@@ -108,7 +108,8 @@ def context(data):
     return guard.Context(worker=worker, cwd=Path(cwd).as_posix(), home=Path.home().as_posix(), closed=closed, branch=branch,
                          root=git_root, is_branch=is_branch,
                          protected={"main", "master", project["base_branch"]}, deploy=project["deploy_commands"],
-                         paid=project["paid_commands"], projects=all_projects(state)[0]), slug
+                         paid=project["paid_commands"], projects=all_projects(state)[0],
+                         merge_deploys={s for s, how in merge_modes().items() if how != "auto"}), slug
 
 
 def record(row):
@@ -200,6 +201,12 @@ def enabled(slug):
     return slug in config.load().get("guard_projects", [])
 
 
+def merge_modes():
+    """매니저의 병합을 켠 프로젝트와 방식. 모양이 틀리면 켜지 않은 것으로 본다."""
+    found = config.load().get("merge_projects")
+    return found if isinstance(found, dict) else {}
+
+
 def _load(file):
     if not file.exists():
         return {}
@@ -267,6 +274,8 @@ def uninstall(slug):
     """한 폴더에서 실패해도 나머지에서는 뺀다. 빼지 못한 까닭을 돌려준다."""
     with config.edit() as c:
         c["guard_projects"] = [s for s in c.get("guard_projects", []) if s != slug]
+        if isinstance(c.get("merge_projects"), dict):  # 다시 켰을 때 병합까지 저절로 켜지지 않게 한다
+            c["merge_projects"].pop(slug, None)
     failed = []
     for folder in folders(slug):
         try:
