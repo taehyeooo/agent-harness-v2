@@ -22,6 +22,8 @@ class Command:
     reads: list = field(default_factory=list)
     stdin: str = None
     piped: bool = False  # xargs로 앞 명령의 결과를 받는다
+    after: bool = False  # 파이프로 앞 명령에 이어졌다
+    level: int = 0       # 치환 안쪽으로 들어간 깊이
 
     @property
     def name(self):
@@ -55,7 +57,7 @@ class Reader:
     def __init__(self, text, depth, i=0, inside=False):
         self.text, self.depth, self.i, self.inside = text, depth, i, inside
         self.parens = self.cases = 0
-        self.out, self.cmd, self.word, self.bare, self.redirect = [], Command(), None, True, None
+        self.out, self.cmd, self.word, self.bare, self.redirect = [], Command(level=depth), None, True, None
         self.heredocs = []
 
     def add(self, s):
@@ -92,7 +94,40 @@ class Reader:
             self.out.append(self.cmd)
             first = next((w for w in self.cmd.words if w not in KEYWORDS), "")
             self.cases += (first == "case" and "in" in self.cmd.words) - (first == "esac" and self.cases > 0)
-        self.cmd = Command()
+        self.cmd = Command(level=self.depth)
+
+    def inside_text(self, text):
+        """따옴표 없는 heredoc처럼 글자이지만 치환은 실행되는 부분."""
+        r = Reader(text, self.depth)
+        r.out = self.out
+        while r.i < len(text):
+            if text[r.i] == "\\":
+                r.i += 2
+            elif not r.substitution():
+                r.i += 1
+
+    def arithmetic(self):
+        """(( 식 )). 안의 <<는 heredoc이 아니다. 겹친 괄호면 읽지 않고 거짓."""
+        j = close(self.text, self.i + 2, ")")
+        if self.word is not None or any(w not in KEYWORDS and w != "for" for w in self.cmd.words) or self.text[j:j + 2] != "))":
+            return False
+        self.inside_text(self.text[self.i + 2:j])
+        self.add(UNKNOWN)
+        self.i = j + 2
+        return True
+
+    def dollar_quoted(self):
+        """$'...'. 역슬래시로 따옴표를 넣을 수 있다."""
+        t, i, out = self.text, self.i + 2, []
+        while i < len(t) and t[i] != "'":
+            if t[i] == "\\" and i + 1 < len(t):
+                out.append({"n": "\n", "t": "\t"}.get(t[i + 1], t[i + 1] if t[i + 1] in "\\'\"" else t[i:i + 2]))
+                i += 1
+            else:
+                out.append(t[i])
+            i += 1
+        self.add("".join(out).replace("$", QUOTED))
+        self.bare, self.i = False, i + 1
 
     def substitution(self):
         """$( 나 백틱 안쪽을 명령으로 읽는다. 읽었으면 참."""
@@ -138,11 +173,7 @@ class Reader:
                 lines.append(line)
             cmd.stdin = "\n".join(lines)
             if not literal and unwrap(cmd).name not in SHELLS:
-                for m in re.finditer(r"\$\(|`", cmd.stdin):
-                    if m[0] == "$(":
-                        self.nested(cmd.stdin, m.end(), True)
-                    else:
-                        self.nested(cmd.stdin[m.end():close(cmd.stdin, m.end(), "`")])
+                self.inside_text(cmd.stdin)
         self.heredocs = []
 
     def read(self):
@@ -163,7 +194,9 @@ class Reader:
             elif c == '"':
                 self.bare = False
                 self.double_quoted()
-            elif self.substitution():
+            elif t.startswith("$'", self.i):
+                self.dollar_quoted()
+            elif self.substitution() or t.startswith("((", self.i) and self.arithmetic():
                 pass
             elif c in "<>" and t.startswith("(", self.i + 1):
                 j, _ = self.nested(t, self.i + 2, True)
@@ -187,7 +220,9 @@ class Reader:
                 if c == ")" and self.inside and not self.parens and not self.cases:
                     return self.out
                 self.parens += (c == "(") - (c == ")" and self.parens > 0)
-                self.i += 1
+                pipe = re.match(r"\|\||\|&?", t[self.i:self.i + 2])
+                self.cmd.after = bool(pipe) and pipe[0] != "||"
+                self.i += len(pipe[0]) if pipe else 1
                 if c == "\n" and self.heredocs:
                     self.bodies()
             else:
@@ -224,7 +259,7 @@ def unwrap(cmd):
             words = rest
         else:
             break
-    return Command(words, env, cmd.writes, cmd.reads, cmd.stdin, piped)
+    return Command(words, env, cmd.writes, cmd.reads, cmd.stdin, piped, cmd.after, cmd.level)
 
 
 def parse(text, depth=0):

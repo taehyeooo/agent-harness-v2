@@ -90,10 +90,37 @@ class LearnTest(VerifyCase):
             if self.task()["status"] == "blocked":
                 break
             self.fix()
-        before = len(self.sources())
+        self.assertEqual(len(self.sources()), 1)  # 되풀이된 지적은 하나다
         did = decisions.all_decisions(self.store, "sample")[-1][1]["id"]
         decisions.answer(self.store, "sample", did, "틀린 지적", "dismiss", self.runner)
-        self.assertEqual(len(self.sources()), before - 1)
+        self.assertEqual(self.sources(), [])
+
+    def test_repeated_finding_is_drafted_once(self):
+        self.round(findings=[FINDING])
+        self.propose(source=self.sources()[0])
+        self.fix()
+        self.round(findings=[FINDING])
+        self.assertEqual(self.sources(), [])
+
+    def test_draft_made_on_another_machine_first(self):
+        self.round(findings=[FINDING])
+        source, begin = self.sources()[0], self.store.transaction
+
+        def after_other(message):
+            self.store.transaction = begin
+            self.propose(source=source)
+            return begin(message)
+        self.store.transaction = after_other
+        with self.assertRaises(HarnessError):
+            self.propose(source=source, rule="다른 규칙")
+        self.assertEqual(len(learn.lessons(self.store, "sample")), 1)
+
+    def test_old_rule_without_source(self):
+        self.propose()
+        path = learn.rel("sample", "L1")
+        with self.store.transaction("시험") as tx:
+            tx.write(path, {k: v for k, v in tx.read(path).items() if k != "source"})
+        self.assertEqual(self.sources(), [])
 
     def test_cli(self):
         f = self.tmp / "l.json"
@@ -128,12 +155,21 @@ class DecisionShowTest(TaskCase):
 
 
     def test_answer_as_shown_on_screen(self):
-        d = {"options": [{"title": "가"}, {"title": "나"}]}
-        for text in ("2", "2️⃣", "2⃣", "2번", " 2. "):
+        d = {"options": [{"title": "요청 키"}, {"title": "락"}]}
+        for text in ("2", "2️⃣", "2⃣", "2번", " 2. ", "2)", "2️⃣ 락", "2. 락", "2번 락으로", "2번으로", "2번으로 해 주세요", "2로 할게", "락", "락으로 가자"):
             with self.subTest(text):
                 self.assertEqual(decisions.picked(d, text), d["options"][1])
-        for text in ("3️⃣", "2번 말고 다른 것", "0"):
-            self.assertIsNone(decisions.picked(d, text))
+        unsure = ("3️⃣", "2번 말고 다른 것", "2번은 싫어요", "2번 요청 키", "1 2", "12", "2번 락 말고")
+        for text in (*unsure, "0", "락 말고", "둘 다 별로", "요청"):
+            with self.subTest(text):
+                self.assertIsNone(decisions.picked(d, text))
+        decisions.ask(self.store, "sample", QUESTION)
+        for text in unsure:
+            with self.subTest(text), self.assertRaises(HarnessError):
+                decisions.answer(self.store, "sample", "D1", text, None, self.runner)
+        self.assertIsNone(decisions.get(self.store, "sample", "D1")["answer"])
+        decisions.answer(self.store, "sample", "D1", "2번 말고 다른 것", "resume", self.runner)
+        self.assertIn("고른 답: 2번 말고 다른 것", self.ok("decision", "show", "sample", "D1"))
 
 
 class ReportTest(VerifyCase):
@@ -166,6 +202,23 @@ class ReportTest(VerifyCase):
             out = self.ok("report", "sample")
         self.assertIn("확인하지 못했습니다", out)
         self.assertNotIn("PR #12 병합", out)
+
+    def test_pull_request_that_is_already_over(self):
+        self.round()
+        for state, text in (("MERGED", "harness task done"), ("CLOSED", "병합 없이 닫혔습니다")):
+            with self.subTest(state):
+                out = self.report(state=state)
+                self.assertIn(text, out[out.index("## 남은 일"):])
+                self.assertNotIn("PR #12 병합", out)
+                with self.info(state=state):
+                    self.assertIn(text, self.ok("verify", "show", "sample", "T1"))
+
+    def test_blocked_task_with_new_commit(self):
+        self.round(results={"S2": "skip"})
+        self.assertNotIn("지난 커밋", self.report())
+        out = self.report(headRefOid="1" * 40)
+        self.assertIn("T1 지난 커밋", out)
+        self.assertIn("커밋이 바뀌어", out[out.index("## 남은 일"):])
 
     def test_merged_without_check(self):
         self.round()

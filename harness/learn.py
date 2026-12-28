@@ -27,14 +27,14 @@ def propose(store, slug, data):
     if not all(isinstance(v, str) and v.strip() for v in data.values()):
         raise HarnessError("규칙 초안에 빈칸이 있습니다.")
     where, found = projects.clean_path(data["where"]), {}
-    if data.get("source"):
-        found = next((c for c in candidates(store, slug) if c["source"] == data["source"]), None)
-        if not found:
-            raise HarnessError(f"learn list에 없는 source입니다: {data['source']}")
-    elif data.get("task"):
-        tasks.get(store, slug, data["task"])
     with store.transaction(f"lesson: {slug} 규칙 초안") as tx:
         projects.require(tx.read(projects.rel(slug)), slug)
+        if data.get("source"):  # 다른 컴퓨터가 먼저 만든 초안을 받은 뒤에 본다
+            found = next((c for c in candidates(store, slug) if c["source"] == data["source"]), None)
+            if not found:
+                raise HarnessError(f"learn list에 없는 source입니다: {data['source']}")
+        elif data.get("task"):
+            tasks.get(store, slug, data["task"])
         rows = lessons(store, slug)
         if same := next((r for r in rows if r["rule"] == data["rule"].strip()), None):
             raise Refused(f"이미 있는 규칙입니다: {same['id']} {same['status']}")
@@ -75,18 +75,22 @@ def approved(store, slug):
 
 
 def candidates(store, slug):
-    """아직 규칙 초안을 만들지 않은 실패. 초안은 매니저가 쓰고 사용자가 정한다. 사용자가 틀렸다고 한 검증은 뺀다."""
+    """아직 규칙 초안을 만들지 않은 실패. 초안은 매니저가 쓰고 사용자가 정한다. 사용자가 틀렸다고 한 지적은 앞뒤 회차에서도 뺀다.
+    같은 작업에서 되풀이된 지적은 하나로 묶는다."""
     answers = [d for _, d in decisions.all_decisions(store, slug)]
-    done, wrong = {r["source"] for r in lessons(store, slug)}, {d.get("dismissed") for d in answers}
-    rows = []
+    done, wrong = {r.get("source") for r in lessons(store, slug)}, {d.get("dismissed") for d in answers}
+    rows, skip = [], set()
     for file in store.files(f"{slug}/reviews/T*.json"):
         name = file.split(f"projects/{slug}/", 1)[1]
-        if name in wrong:
-            continue
         review, key = store.read(file), name.rsplit("/", 1)[-1].removesuffix(".json")
         high = [(f"{key}#{n}", f["summary"]) for n, f in enumerate(review["findings"], 1) if f["severity"] == "high"]
         failed = [(f"{key}#{c['id']}", f"{c['id']}: {c['evidence']}") for c in review["checks"] if c["result"] == "fail"]
-        rows += [{"source": s, "task": review["task"], "cause": "red", "evidence": e} for s, e in high + failed]
+        for source, text in high + failed:
+            same = (review["task"], " ".join(text.split()))
+            if name in wrong or source in done:
+                skip.add(same)
+            rows.append((same, {"source": source, "task": review["task"], "cause": "red", "evidence": text}))
+    rows = list({same: r for same, r in reversed(rows) if same not in skip}.values())[::-1]
     rows += [{"source": d["id"], "task": d["task"], "cause": "reject", "evidence": d["answer"] if not decisions.picked(d, d["answer"]) else d["problem"]}
              for d in answers if d["effect"] == "reject"]
     return [r for r in rows if r["source"] not in done]
