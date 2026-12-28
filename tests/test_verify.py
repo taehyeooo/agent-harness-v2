@@ -1,10 +1,11 @@
+import contextlib
 import json
 import shutil
 from pathlib import Path
 from unittest import mock
 
 from harness import config, decisions, github, tasks, verify
-from harness.store import HarnessError, Refused
+from harness.store import HarnessError, Refused, file_lock
 from tests.helpers import git
 from tests.test_tasks import QUESTION, TaskCase
 
@@ -93,6 +94,22 @@ class VerifyStartTest(VerifyCase):
         head = git(path, "rev-parse", "HEAD")
         self.verify(info={"headRefOid": head})
         self.assertEqual((self.task()["head"], self.task()["runs"][-1]["head"]), (head, head))
+
+    def test_replaced_start_folder_is_cleaned_later(self):
+        real, folders = self.runner.prepare, []
+
+        def prepare(*args):
+            self.runner.prepare = real
+            folders.append(Path(real(*args)))
+            self.verify(replace=True)
+            return str(folders[0])
+        self.runner.prepare = prepare
+        with self.assertRaises(HarnessError):
+            self.verify()
+        self.assertEqual(self.runner.status(self.worker()["handle"]), "working")
+        self.review()
+        self.record()
+        self.assertFalse(folders[0].exists())
 
     def test_only_verifying_tasks(self):
         self.add(owned_paths=["x/"])
@@ -188,6 +205,10 @@ class VerifyRecordTest(VerifyCase):
         self.review(intent=json.loads(example)["intent"])
         with self.assertRaises(HarnessError):
             self.record()
+        line = next(x for x in text.splitlines() if x.strip().startswith('`{"severity"'))
+        self.review(findings=[json.loads(line.strip().strip("`"))])
+        with self.assertRaises(HarnessError):
+            self.record()
 
     def test_only_finished_verifier_is_recorded(self):
         self.verify()
@@ -223,6 +244,40 @@ class HarnessFolderTest(TaskCase):
             (p / "brief.md").write_text("x", encoding="utf-8")
         with self.assertRaises(HarnessError):
             self.commit(folder)()
+
+    def test_other_case_is_refused(self):
+        def folder(p):
+            p.with_name(".Harness").mkdir()
+            (p.with_name(".Harness") / "brief.md").write_text("x", encoding="utf-8")
+            git(p.parent, "add", "-f", ".Harness")
+            (p.parent / ".harness").mkdir(exist_ok=True)
+        with self.assertRaisesRegex(Refused, "커밋돼"):
+            self.commit(folder)()
+
+    def test_link_to_a_file_outside_is_not_followed(self):
+        self.add()
+        self.start()
+        folder, outside = Path(self.worker()["path"]), self.tmp / "outside.md"
+        (folder / ".harness/brief.md").unlink()
+        try:
+            (folder / ".harness/brief.md").symlink_to(outside)
+        except OSError:
+            self.skipTest("링크를 만들 수 없는 기기")
+        self.start(replace=True)
+        self.assertFalse(outside.exists())
+
+    def test_verifier_folder_is_checked_too(self):
+        self.add()
+        self.start()
+        self.finish()
+        with mock.patch.object(github, "pull_request", return_value={
+                "number": 12, "state": "OPEN", "headRefName": self.task()["branch"], "baseRefName": "main", "headRefOid": self.task()["head"]}):
+            verify.start(self.store, "sample", "T1", self.runner)
+            w = self.worker()
+            self.runner.set_status(w["handle"], "finished")
+            git(w["path"], "add", "-f", ".harness/brief.md")
+            with self.assertRaisesRegex(Refused, "커밋돼"):
+                verify.record(self.store, "sample", "T1", self.runner)
 
     def test_link_is_refused(self):
         shared = self.tmp / "shared"
@@ -339,6 +394,108 @@ class FixLoopTest(VerifyCase):
         self.record()
         self.assertEqual(self.task()["status"], "passed")
 
+    def brief(self):
+        return (Path(self.worker()["path"]) / ".harness/brief.md").read_text(encoding="utf-8")
+
+    def ask(self, answer, effect, send=True):
+        did = decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        with contextlib.nullcontext() if send else mock.patch.object(self.runner, "send", side_effect=HarnessError("x")):
+            decisions.answer(self.store, "sample", did, answer, effect, self.runner)
+
+    def test_findings_reach_new_worker_with_unsent_answer(self):
+        self.fail()
+        tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.ask("키 이름은 order-key", "resume", send=False)
+        self.start(replace=True)
+        self.assertIn("중복", self.brief())
+        self.assertIn("order-key", self.brief())
+
+    def test_verifier_knows_what_was_dismissed(self):
+        for _ in range(3):
+            self.fail()
+            self.fix()
+        self.fail()
+        self.ok("decision", "answer", "sample", "D1", "--answer", "2")
+        self.verify()
+        self.assertIn("틀렸다고 정했다", self.brief())
+        self.assertIn(FINDING["scenario"], self.brief())
+
+    def test_new_worker_does_not_fix_dismissed_findings(self):
+        self.fail()
+        tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.ask("지적이 틀렸다", "dismiss")
+        self.start(replace=True)
+        self.assertNotIn("# 수정 요청", self.brief())
+
+    def test_dismiss_keeps_unsent_answer(self):
+        self.fail()
+        self.ask("키 이름은 order-key", "resume", send=False)
+        self.ask("지적이 틀렸다", "dismiss")
+        sent = self.runner._load(self.worker("T1", "implement")["handle"])["sent"][-1]
+        self.assertIn("order-key", sent)
+        self.assertNotIn("# 수정 요청", sent)
+
+    def test_any_rejected_commit_stays_rejected(self):
+        first = self.task()["head"]
+        self.fail()
+        self.fix()
+        self.fail()
+        tasks.deliver(self.store, "sample", "T1", self.runner)
+        w = self.worker("T1", "implement")
+        self.runner.set_status(w["handle"], "finished")
+        git(w["path"], "reset", "-q", "--hard", first)
+        with self.info(headRefOid=first), self.assertRaisesRegex(Refused, "떨어진 커밋"):
+            tasks.finish(self.store, "sample", "T1", self.runner, pr=12)
+        self.finish()
+        with self.assertRaisesRegex(Refused, "떨어진 커밋"):
+            self.verify(info={"headRefOid": first})
+
+    def test_user_rejected_commit_stays_rejected(self):
+        self.round()
+        self.ask("다시", "reject")
+        self.runner.set_status(self.worker("T1", "implement")["handle"], "finished")
+        with self.info(), self.assertRaisesRegex(Refused, "떨어진 커밋"):
+            tasks.finish(self.store, "sample", "T1", self.runner, pr=12)
+
+    def test_request_changed_while_sending_is_kept(self):
+        self.fail()
+        real = self.runner.send
+
+        def send(*args):
+            with tasks.edit(self.store, "sample", "T1", "그사이") as task:
+                task["request"]["note"] = "새 답"
+            return real(*args)
+        with mock.patch.object(self.runner, "send", send):
+            tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.assertEqual(self.task()["request"]["note"], "새 답")
+
+    def test_stop_after_send_does_not_hold_the_lock(self):
+        self.fail()
+        real, free = self.runner.send, []
+
+        def send(*args):
+            handle = real(*args)
+            tasks.cancel(self.store, "sample", "T1", self.runner, "그만", gone=True)
+            return handle
+
+        def stop(handle):
+            with file_lock(self.store.lock_path, 1):
+                free.append(handle)
+            return True
+        with mock.patch.object(self.runner, "send", send), mock.patch.object(self.runner, "stop", stop), self.assertRaises(Refused):
+            tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.assertEqual(len(free), 1)
+
+    def test_clean_keeps_folder_of_worker_that_may_be_alive(self):
+        self.round()
+        self.assertEqual(self.task()["runs"][0]["state"], "finished")
+        with mock.patch.object(self.runner, "stop", return_value=False), self.info(state="MERGED"):
+            status, notes = tasks.done(self.store, "sample", "T1", self.runner)
+        self.assertEqual((status, len(notes)), ("done", 1))
+        self.assertTrue(Path(self.worker("T1", "implement")["path"]).is_dir())
+        self.assertEqual(tasks.clean(self.store, "sample", "T1", self.runner), [])
+        self.assertEqual(config.workers(), {})
+
     def test_findings_reach_worker_replaced_after_delivery(self):
         self.fail()
         tasks.deliver(self.store, "sample", "T1", self.runner)
@@ -397,6 +554,14 @@ class ReportFlowTest(TaskCase):
         with self.assertRaises(Refused):
             tasks.finish(self.store, "sample", "T1", self.runner)
         self.write("고친 보고서")
+        tasks.finish(self.store, "sample", "T1", self.runner)
+        self.assertEqual(self.task()["report_file"], "reports/T1-2.json")
+        self.round("fail")
+        tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.write("첫 보고서")
+        with self.assertRaises(Refused):
+            tasks.finish(self.store, "sample", "T1", self.runner)
+        self.write("다시 고친 보고서")
         tasks.finish(self.store, "sample", "T1", self.runner)
         self.round("pass")
         self.assertEqual(self.task()["status"], "passed")
