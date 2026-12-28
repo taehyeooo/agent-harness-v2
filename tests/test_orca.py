@@ -4,6 +4,7 @@ from unittest import mock
 
 from harness.runners.orca import OrcaRunner
 from harness.store import HarnessError
+from tests.helpers import TempCase, git
 
 
 class OrcaTest(unittest.TestCase):
@@ -85,3 +86,18 @@ class OrcaTest(unittest.TestCase):
                  mock.patch.object(orca.subprocess, "run", return_value=mock.Mock(stdout=out, stderr="", returncode=code)):
                 with self.subTest(out), self.assertRaises(HarnessError):
                     orca.orca("worktree", "list")
+
+
+class OrcaPrepareTest(TempCase):
+    def test_existing_branch_is_used(self):
+        repo, folder = self.tmp / "repo", self.tmp / "folder"
+        git(self.tmp, "init", "-q", "-b", "main", str(repo))
+        git(repo, "commit", "-q", "--allow-empty", "-m", "first")
+        git(repo, "branch", "work/a")
+
+        def call(*args):
+            git(repo, "worktree", "add", "-q", "-b", "work/a-2", str(folder), "main")
+            return {"worktree": {"path": str(folder)}}
+        self.assertEqual(OrcaRunner(call=call, wait=0).prepare(str(repo), "a", "work/a", "main"), str(folder))
+        self.assertEqual(git(folder, "branch", "--show-current"), "work/a")
+        self.assertEqual(git(repo, "branch", "--list", "work/a-2"), "")

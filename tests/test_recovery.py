@@ -3,6 +3,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +44,55 @@ class MergeCrashTest(SyncCase):
             self.crash(resolve, point)
         self.check_usable(resolve)
         self.assertEqual(self.b.read(path("aa"))["z"], 2)
+
+    def half_merge(self):
+        """git이 파일을 쓰다가 꺼진 상태. 새 파일은 반쯤 있고, 있던 파일은 사라졌고, MERGE_HEAD는 아직 없다."""
+        self.put(self.a, "aa", n=1)
+        self.a.sync()
+        self.b.sync()
+        self.put(self.a, "aa", n=2)
+        self.put(self.a, "nn", n=2)
+        self.a.sync()
+
+    def stop_in_merge(self):
+        real = store_module.run_git
+
+        def fake(root, *args, **kw):
+            if args[0] == "merge":
+                (self.b.root / path("aa")).unlink()
+                new = self.b.root / path("nn")
+                new.parent.mkdir(parents=True)
+                new.write_text("{", encoding="utf-8")
+                raise KeyboardInterrupt
+            return real(root, *args, **kw)
+        with mock.patch.object(store_module, "run_git", fake), self.assertRaises(KeyboardInterrupt):
+            self.b.sync()
+
+    def test_kill_while_git_writes_files(self):
+        for name, own in (("빨리 감기", False), ("갈라짐", True)):
+            with self.subTest(name):
+                self.setUp()
+                self.half_merge()
+                if own:
+                    self.put(self.b, "bb", n=1)
+                self.stop_in_merge()
+                self.assertTrue(self.b.trouble())
+                self.put(self.b, "cc", n=1)
+                self.assertEqual(self.b.read(path("aa"))["n"], 1)
+                self.assertIsNone(self.b.read(path("nn")))
+                self.b.sync()
+                self.assertEqual((self.b.read(path("aa"))["n"], self.b.read(path("nn"))["n"]), (2, 2))
+                self.assertEqual(git(self.b.root, "status", "--porcelain"), "")
+
+    def test_untracked_file_in_the_way_is_kept(self):
+        self.half_merge()
+        mine = self.b.root / path("nn")
+        mine.parent.mkdir(parents=True)
+        mine.write_text("내 메모", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            self.b.sync()
+        self.put(self.b, "cc", n=1)
+        self.assertEqual(mine.read_text(encoding="utf-8"), "내 메모")
 
     def test_clone_with_crlf_setting_has_no_fake_changes(self):
         self.put(self.a, "aa", n=1)
@@ -138,6 +188,49 @@ class CrashTest(TempCase):
             self.store.sync()
 
 
+    def test_own_ssh_command_is_kept(self):
+        seen = []
+
+        def fake(args, env, seconds):
+            seen.append((args, env.get("GIT_SSH_COMMAND")))
+            return real(args, env, seconds)
+        real = store_module.run_tree
+        git(self.state, "remote", "add", "origin", str(self.tmp / "none"))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            os.environ.pop("GIT_SSH", None)
+            for own in (False, True):
+                if own:
+                    git(self.state, "config", "core.sshCommand", "my-ssh")
+                with mock.patch.object(store_module, "run_tree", fake), self.assertRaises(HarnessError):
+                    self.store.sync()
+                fetch = [ssh for args, ssh in seen if "fetch" in args][-1]
+                self.assertEqual(fetch, None if own else "ssh -o BatchMode=yes")
+
+
+class RunTreeTest(TempCase):
+    def spawn(self, child, then):
+        code = f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n{then}"
+        return store_module.run_tree([sys.executable, "-c", code], dict(os.environ), 3)
+
+    def test_timeout_kills_grandchildren(self):
+        mark = self.tmp / "mark"
+        started = self.tmp / "started"
+        child = (f"import time, pathlib\npathlib.Path({str(started)!r}).touch()\ntime.sleep(5)\n"
+                 f"pathlib.Path({str(mark)!r}).touch()")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.spawn(child, "time.sleep(30)")
+        self.assertTrue(started.exists())
+        time.sleep(5)
+        self.assertFalse(mark.exists())
+
+    def test_leftover_child_does_not_block(self):
+        start = time.monotonic()
+        r = self.spawn("import time\ntime.sleep(8)", "print('끝'.encode('unicode_escape').decode())")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "\\ub05d"))
+        self.assertLess(time.monotonic() - start, 6)
+
+
 class ExitCodeTest(TempCase):
     def test_broken_paths_exit_2(self):
         f = self.tmp / "file"
@@ -156,5 +249,6 @@ class ExitCodeTest(TempCase):
         self.ok("project", "add", "sample", "--repo", "o/r", "--sensitive-path", "src/pay/")
         self.assertEqual(self.cli("project", "set", "sample", "--sensitive-path", "")[0], 2)
         self.assertIn("project set sample --test-command", self.ok("status"))
+        self.assertEqual(self.cli("project", "set", "sample", "--sensitive-path", "a/", "--clear", "sensitive_paths")[0], 2)
         self.ok("project", "set", "sample", "--clear", "sensitive_paths")
         self.assertNotIn("src/pay", self.ok("project", "list", "--json"))
