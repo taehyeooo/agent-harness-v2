@@ -121,6 +121,15 @@ class AddTest(TaskCase):
     def test_report_task_needs_no_paths(self):
         self.add(kind="report", owned_paths=None)
 
+    def test_brief_says_what_is_out_of_scope(self):
+        self.add()
+        text = self.ok("task", "brief", "sample", "T1")
+        self.assertIn("맡은 일 때문에 생기거나 드러나는 문제는 맡은 경로 안에서 함께 고치고", text)
+        self.assertIn("전부터 있던 문제는 고치지 않고", text)
+        self.assertIn("그 문제 때문에 재는 방법을 채울 수 없으면 멈추고 묻는다", text)
+        self.assertIn("고칠 파일이 겹치면 멈추고 알린다", text)
+        self.assertIn("다른 PR의 브랜치 위에 쌓지 않는다. 그 PR의 코드가 필요하면 멈추고 묻는다", text)
+
     def test_brief_has_goal_not_steps(self):
         self.add()
         text = self.ok("task", "brief", "sample", "T1")

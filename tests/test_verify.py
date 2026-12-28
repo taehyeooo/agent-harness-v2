@@ -7,7 +7,7 @@ from unittest import mock
 from harness import config, decisions, github, tasks, verify
 from harness.store import HarnessError, Refused, file_lock
 from tests.helpers import git
-from tests.test_tasks import QUESTION, TaskCase
+from tests.test_tasks import QUESTION, TaskCase, spec
 
 
 class VerifyCase(TaskCase):
@@ -80,6 +80,116 @@ class VerifyAgentTest(VerifyCase):
         with self.assertRaises(Refused):
             tasks.deliver(self.store, "sample", "T1", self.runner)
         self.assertIsNotNone(self.task()["request"])
+
+
+class WaitForMergeTest(VerifyCase):
+    def test_same_files_wait_until_the_pull_request_is_merged(self):
+        self.round()
+        self.assertEqual(self.task()["status"], "passed")
+        self.add(owned_paths=["src/order/pay.ts"])
+        self.add(owned_paths=["docs/"])
+        with self.assertRaisesRegex(Refused, r"PR #12가 같은 파일.*\n병합하고 harness task done sample T1.*\n.*cancel sample T1로 그만두고 PR #12를 닫으세요"):
+            self.start("T2")
+        self.assertEqual((self.task("T2")["status"], self.task("T2")["runs"]), ("todo", []))
+        self.start("T3")  # 겹치지 않으면 기다리지 않는다
+        with self.info(state="MERGED", mergedAt="2027-01-05T00:00:00Z"):
+            tasks.done(self.store, "sample", "T1", self.runner)
+        self.start("T2")
+        self.assertEqual(self.task("T2")["status"], "running")
+
+    def test_blocked_pull_request_also_holds_its_files(self):
+        self.round()
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        self.assertEqual(self.task()["status"], "blocked")
+        self.add()
+        with self.assertRaisesRegex(Refused, "막혀 있습니다. harness status"):
+            self.start("T2")
+
+    def test_blocked_before_the_pull_request_is_recorded(self):
+        self.add(owned_paths=["docs/"])
+        self.start("T2")
+        self.runner.set_status(self.worker("T2")["handle"], "finished")
+        decisions.ask(self.store, "sample", QUESTION, "T2", self.runner)
+        with tasks.edit(self.store, "sample", "T2", "끝난 워커") as t:
+            t["runs"][-1]["state"] = "finished"
+        self.assertEqual((self.task("T2")["status"], self.task("T2")["pr"]), ("blocked", None))
+        self.add(owned_paths=["docs/a.md"])
+        with self.assertRaisesRegex(Refused, "막혀 있습니다. harness status"):
+            self.start("T3")
+        tasks.cancel(self.store, "sample", "T2", self.runner, "그만둠")
+        self.start("T3")
+
+    def test_reports_and_other_projects_do_not_wait(self):
+        self.round()
+        report = self.add(kind="report")
+        self.start(report)
+        with tasks.edit(self.store, "sample", report, "끝난 보고서") as t:
+            t["status"] = "passed"
+        self.ok("project", "add", "other", "--repo", "owner/other", "--local-path", self.repo)
+        tasks.add(self.store, "other", spec(branch="work/other-1"))
+        tasks.start(self.store, "other", tasks.add(self.store, "other", spec(branch="work/other-2")), self.runner)  # T1과 번호가 다르다
+        with self.info(state="MERGED", mergedAt="2027-01-05T00:00:00Z"):
+            tasks.done(self.store, "sample", "T1", self.runner)
+        self.start(self.add())  # 끝난 보고서도 막지 않는다
+
+    def test_started_task_is_not_stopped_by_a_waiting_one(self):
+        """이 규칙이 없던 때 함께 시작한 작업. 서로 기다리다 둘 다 멈추면 안 된다."""
+        self.add(owned_paths=["docs/"])
+        self.start("T2")
+        self.round()
+        with tasks.edit(self.store, "sample", "T2", "예전 기록") as t:
+            t["owned_paths"] = ["src/order/"]
+        did = decisions.ask(self.store, "sample", QUESTION, "T2", self.runner)
+        decisions.answer(self.store, "sample", did, "1", "resume", self.runner)
+        self.assertEqual(self.task("T2")["status"], "running")
+
+    def test_waiting_task_leaves_room_for_others(self):
+        self.round()
+        for n in range(tasks.MAX_ACTIVE):
+            self.start(self.add(owned_paths=[f"p{n}/"]))
+
+    def test_old_problem_does_not_fail_the_review(self):
+        self.round(findings=[{**FINDING, "severity": "low", "summary": "전부터 있던 문제: 중복"}])
+        self.assertEqual(self.task()["status"], "passed")
+        with self.info():
+            self.assertIn("  - 전부터 있던 문제: 중복, a.ts:1", self.ok("report", "sample"))
+
+    def test_old_problem_cannot_fail_the_review(self):
+        self.verify()
+        for severity in ("high", "medium"):
+            self.review(findings=[{**FINDING, "severity": severity, "summary": "전부터 있던 문제: 중복"}])
+            with self.subTest(severity), self.assertRaisesRegex(HarnessError, "low로 적습니다"):
+                self.record()
+            self.assertEqual((self.task()["status"], self.task()["fix_rounds"]), ("verifying", 0))
+
+    def report_shows(self, **info):
+        with self.info(**info):
+            self.assertIn("  - 전부터 있던 문제: 중복, a.ts:1", out := self.ok("report", "sample"))
+        return out
+
+    def test_report_shows_old_problems_in_every_state(self):
+        old = {**FINDING, "severity": "low", "summary": "전부터 있던 문제: 중복"}
+        self.round(findings=[old], diagram="flowchart LR\n  A --> B")
+        out = self.report_shows()
+        self.assertLess(out.index("전부터 있던 문제"), out.index("구조:"))  # 그림 뒤에 두면 작업 항목에서 떨어진다
+        self.report_shows(state="CLOSED")
+        with mock.patch.object(github, "pull_request", side_effect=HarnessError("연결 실패")):
+            self.assertIn("전부터 있던 문제: 중복", self.ok("report", "sample"))
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        self.report_shows()
+
+    def test_verifier_must_prove_the_problem_is_old(self):
+        self.verify()
+        text = (Path(self.worker()["path"]) / ".harness/brief.md").read_text(encoding="utf-8")
+        for part in ("`low`로 적고 `summary`를 `전부터 있던 문제:`로", "구현 전 코드에서도 똑같이 나는지 직접 확인하고", "PR은 #12이고 기준 브랜치는 `main`",
+                     "git merge-base origin/main HEAD", "PR 본문에 적힌 `전부터 있던 문제:`도"):
+            self.assertIn(part, text)
+
+    def test_fix_request_leaves_old_problems_alone(self):
+        self.round(findings=[FINDING, {**FINDING, "severity": "low", "summary": "전부터 있던 문제: 중복"}])
+        text = tasks.request_text(self.store, "sample", self.task())
+        self.assertIn("`전부터 있던 문제:`로 시작하는 지적은", text)
+        self.assertIn("그 문제 때문에 재는 방법을 채울 수 없으면 멈추고 묻는다", text)
 
 
 FINDING = {"severity": "high", "area": "correctness", "location": "a.ts:1", "summary": "중복", "scenario": "두 번 누름"}

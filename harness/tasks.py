@@ -148,6 +148,24 @@ def busy(task):
     return task["status"] in ACTIVE or (task["status"] == "blocked" and any(r["state"] in LIVE for r in task["runs"]))
 
 
+def check_merged(store, slug, task):
+    """앞 작업의 코드가 아직 기준 브랜치에 없으면 새로 시작하지 않는다. 막힌 작업은 PR 번호를 적기 전일 수도 있다.
+    처음 시작할 때만 본다. 하던 작업까지 막으면 서로 기다리다 둘 다 멈출 수 있다."""
+    if task["kind"] != "change":
+        return
+    for _, t in all_tasks(store, slug):
+        if t["id"] == task["id"] or t["kind"] != "change" or t["status"] not in ("passed", "blocked"):
+            continue
+        for a in task["owned_paths"]:
+            for b in t["owned_paths"]:
+                if overlaps(a, b):
+                    pr, close = (f" PR #{t['pr']}", f"고 PR #{t['pr']}를 닫으세요") if t["pr"] else ("", "세요")
+                    how = (f"{t['id']}는 막혀 있습니다. harness status가 알려 주는 대로 풀어서 끝내세요. PR을 이미 병합했으면" if t["status"] == "blocked"
+                           else "병합하고") + f" harness task done {slug} {t['id']}로 마무리한 뒤 시작하세요."
+                    raise Refused(f"{t['id']}{pr}가 같은 파일을 맡았고 아직 끝나지 않았습니다: {a}, {b}\n"
+                                  f"{how}\n병합하지 않을 거면 harness task cancel {slug} {t['id']}로 그만두{close}.")
+
+
 def check_room(store, slug, task):
     active = [(s, t) for s, t in all_tasks(store) if busy(t) and (s, t["id"]) != (slug, task["id"])]
     if len(active) >= MAX_ACTIVE:
@@ -165,6 +183,8 @@ def move(store, slug, task, status, event):
         raise Refused(f"{task['id']}는 {task['status']}에서 {status}로 바꿀 수 없습니다.")
     if status in ACTIVE and task["status"] not in ACTIVE:
         check_room(store, slug, task)
+        if task["status"] == "todo":
+            check_merged(store, slug, task)
     task["status"] = status
     if status in CLOSED:
         task["blocked_by"] = task["request"] = None

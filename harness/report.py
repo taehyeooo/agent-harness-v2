@@ -43,29 +43,32 @@ def project(store, slug):
         fresh = list(pool.map(lambda t: verify.freshness(p, t), rows))
     done, tests, left, ask = [], [], [], []
     for t, (stale, note, over) in zip(rows, fresh):
-        name, v = f"{t['id']} {line(t['title'])}", t["verdict"]
+        name, v, old = f"{t['id']} {line(t['title'])}", t["verdict"], ""
         good = v and stale is False and t["status"] != "merged_unverified"
-        if good or v and t["status"] not in ("passed", *tasks.CLOSED):
+        shown = good or v and t["status"] not in ("passed", *tasks.CLOSED)
+        if shown or v and stale is None:
             review = store.read(f"projects/{slug}/{v['review']['file']}")
+            old = "".join(f"\n  - {line(f['summary'])}, {line(f['location'])}" for f in review["findings"] if f["summary"].strip().startswith(verify.OLD))
+        if shown:
             name_in_table = t["id"] + (" 지난 커밋" if stale else " 커밋 확인 못 함" if stale is None else "")
             tests += [(name_in_table, c["id"], c["result"], c["evidence"]) for c in review["checks"]]
         if over:
-            left.append(f"- {name}: {note}")
+            left.append(f"- {name}: {note}{old}")
         elif t["status"] in ("done", "merged_unverified") or t["status"] == "passed" and stale is not True:
             text = f"- {name}: " + ("검증 통과, 전달 기다림" if t["status"] == "passed" and not t["pr"] else STATUS[t["status"]])
             text += (f" {MARKS[v['grade']]}" if good else "") + (f", PR #{t['pr']}" if t["pr"] else "") + (f". {note}" if note else "")
             if good:
                 if v["accepted_skips"]:
                     text += f". 확인하지 못한 {', '.join(v['accepted_skips'])}은 사용자가 받아들임"
-                text += f"\n  {line(review['intent'])}"
+                text += f"\n  {line(review['intent'])}{old}"
                 if review.get("diagram") or verify.big(v):
                     text += f"\n\n{verify.picture(review, v)}\n\n구조: {line(review['architecture'])}\n"
-            done.append(text)
+            done.append(text if good else text + old)
         elif t["status"] == "passed":
             left.append(f"- {name}: 판정 뒤 커밋이 바뀌어 다시 검증해야 함")
         else:
             left.append(f"- {name}: {STATUS[t['status']]}" + (f", {t['fix_rounds']}번 고침" if t["fix_rounds"] else "")
-                        + (f", 지난 검증 {MARKS[v['grade']]}" if v else "") + (f". {note}" if note else ""))
+                        + (f", 지난 검증 {MARKS[v['grade']]}" if v else "") + (f". {note}" if note else "") + old)
         if t["status"] == "merged_unverified":
             ask.append(f"- {name} 사후 검증을 할지")
         elif t["status"] == "passed" and stale is False and not over:

@@ -112,8 +112,8 @@ class DecisionTest(TaskCase):
     def test_answer_is_kept_when_there_is_no_room(self):
         self.end_worker()
         self.ask()
-        self.add()  # 같은 경로
-        self.start("T2")
+        for n in range(tasks.MAX_ACTIVE):  # 쉬는 동안 다른 작업이 자리를 모두 채운다
+            self.start(self.add(owned_paths=[f"p{n}/"]))
         notes = self.answer("resume")
         self.assertEqual(self.task()["status"], "blocked")
         self.assertEqual(decisions.get(self.store, "sample", "D1")["answer"], "1")
@@ -143,8 +143,15 @@ class DecisionTest(TaskCase):
     def test_blocked_task_does_not_take_a_slot(self):
         self.end_worker()
         self.ask()
+        for n in range(tasks.MAX_ACTIVE):
+            self.start(self.add(owned_paths=[f"p{n}/"]))
+
+    def test_blocked_task_still_holds_its_files(self):
+        self.end_worker()
+        self.ask()
         self.add()
-        self.start("T2")
+        with self.assertRaisesRegex(Refused, "막혀 있습니다"):
+            self.start("T2")
 
     def test_question_must_be_complete(self):
         for bad in ({"cause": ""}, {"options": []}, {"recommended": 3}, {"reasons": []},
