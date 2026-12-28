@@ -379,6 +379,63 @@ class TableTest(unittest.TestCase):
         self.check("allow", ["git commit -m $'gh pr merge\\n' && ls", "echo $((1<<2)); ls"])
 
 
+class OtherRepoTest(unittest.TestCase):
+    """다른 폴더에서 연 세션이 서비스 레포를 향해 부르는 명령."""
+
+    def check(self, verdict, commands, **kw):
+        shop = guard.Project("acme/shop", "develop", ["gh workflow run", "gh api -X", "./go.sh"], ["pay up"], ["/work/shop"])
+        kw = {"projects": [shop, guard.Project("acme/site", folders=["/work/site"])], **kw}
+        for c in commands:
+            with self.subTest(c):
+                context = guard.Context(cwd="/manager", home=HOME, **kw)
+                self.assertEqual(guard.decide("Bash", {"command": c}, context)[0], verdict)
+
+    def test_deploy_approval_is_asked_for_every_repo(self):
+        approve = "actions/runs/12/pending_deployments"
+        commands = [
+            f"gh api -X POST repos/acme/site/{approve} -f state=approved", f"gh api repos/acme/none/{approve} --input a.json",
+            f'R=acme/site; gh api --method=POST "/repos/$R/actions/runs/$ID/pending_deployments" -F "environment_ids[]=1"',
+            f"for r in acme/site acme/none; do gh api -X POST repos/$r/{approve}; done", f"E=repos/acme/site/{approve}; gh api $E -f state=approved",
+            f"gh api -X POST https://api.github.com/repos/acme/site/{approve}", f"gh api -X POST repos/{{owner}}/{{repo}}/{approve}",
+            f"gh api -X POST repositories/99/{approve}", "gh api -X POST repos/acme/site/actions/runs/12/deployment_protection_rule -f state=approved",
+            "gh api graphql -f query='mutation { approveDeployments(input: {}) { x } }'", "gh api -X POST repos/acme/site/deployments -f ref=main",
+            "gh api repos/acme/site/releases -f tag_name=v1", "gh api -X POST repos/acme/site/actions/workflows/deploy.yml/dispatches -f ref=main",
+            "gh api repos/acme/site/actions/workflows/ci.yml/dispatches -f 'inputs[environment]=production'",
+            "gh api repos/acme/site/dispatches -f event_type=deploy"]
+        self.check("ask", commands)
+        self.check("ask", commands, projects=[])  # 등록한 프로젝트가 없어도 묻는다
+        self.check("deny", commands, worker=True)
+        self.check("allow", [
+            f"gh api repos/acme/site/{approve}", f"gh api -X GET repos/acme/site/{approve} -f per_page=1", "gh api repos/acme/site/deployments",
+            "gh api repos/acme/site/releases", "gh api repos/acme/site/issues/1/comments -f body=pending_deployments",
+            "gh api -X POST repos/acme/site/actions/workflows/ci.yml/dispatches -f ref=main", "gh api -X POST repos/acme/product/dispatches -f event_type=ci",
+            "gh api graphql -f query='query { repository { deployments(first: 1) { nodes { id } } } }'"])
+
+    def test_rules_of_the_repo_named_in_the_command(self):
+        self.check("ask", [
+            "gh -R acme/shop workflow run ci.yml", "gh workflow run ci.yml --repo acme/shop", "gh workflow run ci.yml --repo=acme/shop",
+            "gh workflow run ci.yml -Racme/shop", "gh workflow run ci.yml -R https://github.com/Acme/Shop.git", "gh workflow run ci.yml -R github.com/acme/shop",
+            "GH_REPO=acme/shop gh workflow run ci.yml", "env GH_REPO=acme/shop gh workflow run ci.yml", "export GH_REPO=acme/shop; gh workflow run ci.yml",
+            "R=acme/shop; gh workflow run ci.yml -R $R", "bash -c 'gh workflow run ci.yml -R acme/shop'", "gh api -X PATCH repos/acme/shop/issues/1 -f state=closed",
+            "gh api /repos/ACME/shop/issues/1 -X PATCH"])
+        self.check("deny", ["gh api -X PATCH repos/acme/shop/git/refs/heads/develop -f sha=a"])
+        self.check("allow", [
+            "gh workflow run ci.yml", "gh workflow run ci.yml -R acme/site", "gh workflow run ci.yml -R other/shop", "gh pr list -R acme/shop", "gh api repos/acme/shop/pulls",
+            "gh api -X PATCH repos/acme/site/issues/1 -f state=closed", "gh api -X PATCH repos/acme/site/git/refs/heads/develop -f sha=a",
+            "gh workflow run ci.yml -R acme/site; gh pr list -R acme/shop", 'gh pr comment 3 -R acme/site --body "gh workflow run ci.yml -R acme/shop"'])
+
+    def test_unreadable_repo_uses_every_rule(self):
+        self.check("ask", ['gh workflow run ci.yml -R "$X"', 'gh workflow run ci.yml -R "$(cat repo.txt)"', "for r in acme/site acme/shop; do gh workflow run ci.yml -R $r; done",
+                           "gh api -X PATCH repos/{owner,x}/shop/issues/1", "gh api -X PATCH repositories/99/issues/1"])
+        self.check("allow", ['gh pr list -R "$X"', "gh api repos/$R/pulls"])
+
+    def test_rules_of_the_folder_moved_into(self):
+        self.check("ask", ["cd /work/shop && ./go.sh", "cd /work/shop/api && gh workflow run ci.yml", "cd /work/shop && pay up",
+                           "cd /work/shop && gh api -X PATCH repos/{owner}/{repo}/issues/1"])
+        self.check("deny", ["cd /work/shop && git push origin develop", "git -C /work/shop push origin develop"])
+        self.check("allow", ["./go.sh", "cd /work/site && ./go.sh", "cd /work/shopping && ./go.sh", "git push origin develop", "cd /work/shop && npm test"])
+
+
 class ToolTest(unittest.TestCase):
     def decide(self, tool, **kw):
         return guard.decide(tool, kw, ctx())[0]
@@ -461,6 +518,17 @@ class HookTest(TempCase):
         config.set_worker("sample/T1/run-1", {"path": str(folder), "role": "implement", "handle": "x"})
         self.assertEqual(self.hook("make release", folder=folder)[1]["permissionDecision"], "deny")
         self.assertEqual(self.hook("harness task done sample T1", folder=folder)[1]["permissionDecision"], "deny")
+
+    def test_other_folder_uses_the_rules_of_the_repo(self):
+        folder, work = self.tmp / "manager", self.tmp / "work"
+        folder.mkdir(), work.mkdir()
+        config.set_worker("sample/T1/run-1", {"path": str(work), "role": "implement", "handle": "x"})
+        self.ok("project", "set", "sample", "--base-branch", "develop", "--deploy-command", "gh workflow run", "--deploy-command", "make release")
+        for command, verdict in (("gh workflow run ci.yml -R o/sample", "ask"), ("gh workflow run ci.yml", "allow"), (f"cd '{self.repo.as_posix()}' && make release", "ask"),
+                                 (f"cd '{work.as_posix()}' && make release", "ask"), (f"git -C '{self.repo.as_posix()}' push origin develop", "deny"),
+                                 ("gh api -X POST repos/o/none/actions/runs/1/pending_deployments", "ask")):
+            with self.subTest(command):
+                self.assertEqual(self.hook(command, folder=folder)[1]["permissionDecision"], verdict)
 
     def test_broken_input_blocks(self):
         for raw in ("", "{", "[]", "{}", '{"tool_name": "Bash", "tool_input": "x"}', '{"tool_name": "Bash", "tool_input": {"command": 3}}'):
