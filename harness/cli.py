@@ -142,13 +142,13 @@ def cmd_task_clean(a):
 
 
 def cmd_task_resume(a):
-    decisions.resume(config.open_store(), a.slug, a.id, get_runner())
-    print(f"작업을 이어 갑니다: {a.id}")
+    text = decisions.resume(config.open_store(), a.slug, a.id, get_runner())
+    print(text or f"작업을 이어 갑니다: {a.id}")
 
 
 def cmd_task_retry(a):
-    tasks.deliver(config.open_store(), a.slug, a.id, get_runner())
-    print(f"수정을 요청했습니다: {a.id}")
+    text = tasks.deliver(config.open_store(), a.slug, a.id, get_runner())
+    print(text or f"수정을 요청했습니다: {a.id}")
 
 
 def cmd_task_done(a):
@@ -161,6 +161,11 @@ def cmd_task_done(a):
 def cmd_verify_start(a):
     run = verify.start(config.open_store(), a.slug, a.id, get_runner(), a.replace, a.gone, a.agent)
     print(f"검증을 시작했습니다: {a.id} {run}")
+
+
+def cmd_verify_pr(a):
+    tid, run = verify.pull_request(config.open_store(), a.slug, a.number, get_runner(), read_input(a.file) if a.file else None)
+    print(f"PR #{a.number}의 검증을 시작했습니다: {tid} {run}\n워커가 끝나면 harness verify record {a.slug} {tid}")
 
 
 def cmd_verify_record(a):
@@ -283,6 +288,11 @@ def cmd_check_run(a):
 def cmd_decision_answer(a):
     print_notes(decisions.answer(config.open_store(), a.slug, a.id, a.answer, a.effect, get_runner()))
     print(f"답을 기록했습니다: {a.id}")
+    store = config.open_store()
+    if tid := decisions.get(store, a.slug, a.id)["task"]:
+        task = tasks.get(store, a.slug, tid)
+        if task.get("adopted") and (step := next_step(store, a.slug, task)):
+            print(f"다음: {step}")
 
 
 def cmd_decision_list(a):
@@ -314,6 +324,10 @@ def next_step(store, slug, t):
     if t["status"] == "verifying":
         run = tasks.last_run(t, "verify")
         return f"harness verify {'record' if run and run['state'] == 'running' else 'start'} {slug} {t['id']}"
+    if t["status"] == "running" and t.get("adopted"):
+        if not t["request"]:  # 지적을 기각해 고칠 것이 없다
+            return f"harness verify pr {slug} {t['pr']}"
+        return f"harness task retry {slug} {t['id']}로 지적을 보고 고쳐 올린 뒤 harness verify pr {slug} {t['pr']}"
     if t["status"] == "running" and t["request"]:
         return f"harness task {'retry' if t['request']['kind'] == 'fix' else 'resume'} {slug} {t['id']}"
     if t["status"] == "running" and t["kind"] == "report":
@@ -425,6 +439,10 @@ def build_parser():
     p.add_argument("--replace", action="store_true", help="하던 검증을 버리고 새로 시작한다")
     p.add_argument("--gone", action="store_true", help="예전 워커가 없다는 것을 직접 확인했다")
     p.add_argument("--agent", help="검증할 에이전트")
+    p = command(group, "pr", cmd_verify_pr, "직접 연 세션이 올린 PR을 등록하고 검증한다. 고친 뒤 다시 부르면 이어서 검증한다")
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("number", type=int, metavar="PR번호")
+    p.add_argument("--file", metavar="기준.json", help="목표와 재는 방법을 직접 정한다. 없으면 프로젝트의 테스트 명령을 쓴다")
     p = task_command("record", cmd_verify_record, "검증 결과를 검사하고 판정한다")
     p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
     task_command("show", cmd_verify_show, "검증 결과를 보여 준다")

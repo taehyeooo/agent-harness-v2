@@ -5,7 +5,7 @@ import subprocess
 
 from harness.store import HarnessError
 
-PR_FIELDS = "number,state,headRefName,baseRefName,headRefOid,mergedAt,labels"
+PR_FIELDS = "number,state,headRefName,baseRefName,headRefOid,mergedAt,labels,title,isCrossRepository"
 
 
 def gh(*args):
