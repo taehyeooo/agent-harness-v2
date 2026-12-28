@@ -219,14 +219,17 @@ class TableTest(unittest.TestCase):
     def test_help_does_not_do_the_work(self):
         self.check("allow", [
             "gh pr merge --help", "gh pr merge -h", "gh pr merge 3 --squash --help", "gh pr -R o/r merge --help", "gh help pr merge", "gh auth token --help",
-            "gh pr merge --help | head -40", "gh pr merge 3 --auto --help", "gh pr merge 3 -b x --help", "gh api --help", "harness guard uninstall sample -h", "git push --help", "git push -h", "git commit --help", "harness guard uninstall --help"], branch="main")
+            "gh pr merge --help | head -40", "gh pr merge 3 --auto --help", "gh pr merge 3 -sd --help", "gh pr merge 3 -r --help", "gh pr merge 3 --delete-branch --help", "gh pr merge 3 -b x --help", "gh api --help", "harness guard uninstall sample -h", "git push --help", "git push -h", "git commit --help", "harness guard uninstall --help"], branch="main")
         self.check("deny", [
             "gh pr merge 3 --subject --help", "gh pr merge 3 -b --help", "gh pr merge 3 --body -h", "gh pr merge 3 -t --help", "gh pr merge 3 -- --help",
-            "gh pr merge 3 --help=false", "gh pr merge 3 --new-option --help", "X=--subject; gh pr merge 3 $X --help", 'gh pr merge 3 "$B" --help',
+            "gh pr merge 3 --help=false", "gh pr merge 3 --new-option --help", "gh pr merge 3 --help --help=false", "gh pr merge 3 * --help", "gh pr merge 3 a? --help", "gh pr merge 3 [a] --help", "X=--subject; gh pr merge 3 $X --help", 'gh pr merge 3 "$B" --help',
             "gh pr merge 3 $(echo -b) --help", "gh pr merge 3 {3,-b} --help", "gh api -X PUT repos/o/r/pulls/3/merge -p --help",
             "gh api -X PUT repos/o/r/pulls/3/merge --input --help", "gh api -X PUT repos/o/r/pulls/3/merge --cache --help",
             "gh api -X PUT repos/o/r/pulls/3/merge -f --help", "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc -p --help", "gh pr merge --help && gh pr merge 3", "gh pr merge --help; git push origin main", "gh auth token -h github.com",
-            "gh auth status -t -h github.com", "echo --help | xargs gh pr merge 3", "git push origin main -o --help"])
+            "gh auth status -t -h github.com", "echo --help | xargs gh pr merge 3", "git push origin main -o --help",
+            "gh api -X=PUT repos/o/r/pulls/3/merge", "gh api -iX PUT repos/o/r/pulls/3/merge", "gh api -X=PATCH repos/o/r/git/refs/heads/main"])
+        self.check("ask", ["gh workflow run deploy.yml -r --help", "gh workflow run deploy.yml --ref --help"], branch="main")
+        self.check("allow", ["gh api -X=GET repos/o/r/pulls/3/merge", "gh workflow run deploy.yml --help"], branch="main")
 
     def test_git_grep_shows_what_is_in_the_file(self):
         self.check("deny", [
@@ -236,12 +239,16 @@ class TableTest(unittest.TestCase):
             "git grep KEY -- .env -l", "git show ':(top).env'", "git grep -Ocat KEY .env", "git grep -Oless KEY .env", "git grep -lO KEY .env",
             "git grep -l --open-files-in-pager=cat KEY .env", "git grep -l --no-files-with-matches KEY .env", "git grep -c --no-count KEY .env",
             "git grep -e -l .env", "git grep -eKEYe .env", "git grep -A3 KEY .env", "git grep KEY ':(icase).ENV'", "git grep KEY ':/:.env'",
-            "git show :0:.env", "git log -p -- ':(top).env'", "git diff ':(top).env'", "bash -c 'git grep KEY .env'"])
+            "git show :0:.env", "git log -p -- ':(top).env'", "git diff ':(top).env'", "git grep -f pats .env", "git grep --no-quiet KEY .env",
+            "git log -u -- .env", "git log -U3 -- .env", "git log --cc -- .env", "git log --patch-with-stat -- .env", "git log -pU5 -- .env", "git log -L1,3:.env",
+            "git log -L 1,3:.env", "git show --stat -p HEAD -- .env", "git diff --stat -p -- .env", "git blame -s .env", "git cat-file -p HEAD:.env", "bash -c 'git grep KEY .env'"])
         self.check("allow", [
             "git grep .env", "git grep -n .env src", "git grep -e .env -- README.md", "git grep KEY", "git grep KEY -- '*.ts'", "git grep KEY .env.example",
             "git grep -l KEY .env", "git grep -L KEY .env", "git grep -c KEY .env", "git grep -q KEY .env", "git grep -nl KEY .env", "git grep -ln KEY .env", "git grep --name-only KEY .env",
             "git grep --files-with-matches KEY .env", "git grep --count KEY .env", "git grep KEY -- ':!.env'", "git grep KEY -- ':(exclude).env'",
-            "git grep KEY -- . ':^.env'", "git grep KEY -- ':/!.env'", "git grep --no-count -l KEY .env", "git diff -- ':(exclude,top).env'", "git grep -A 3 .env README.md", "echo 'git grep KEY .env'"])
+            "git grep KEY -- . ':^.env'", "git grep KEY -- ':/!.env'", "git grep --no-count -l KEY .env", "git grep -l --no-count KEY .env", "git grep --max-count 1 .env README.md",
+            "git grep -m 1 .env README.md", "git grep --quiet KEY .env", "git grep --files-without-match KEY .env", "git diff --name-only -p -- .env",
+            "git cat-file -s HEAD:.env", "git show -s HEAD -- .env", "git diff --raw -- .env", "git log --stat -- .env", "git log -S KEY -- .env", "git diff -- ':(exclude,top).env'", "git grep -A 3 .env README.md", "echo 'git grep KEY .env'"])
 
     def test_escaped_text_in_open_heredoc(self):
         self.check("allow", [
