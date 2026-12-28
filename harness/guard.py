@@ -37,6 +37,11 @@ GREP_VALUES = {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-j", "-M",
                "--iglob", "--type", "--max-count", "--regexp", "--file", "--context", "--after-context", "--before-context"}
 SEARCH_VALUES = {"sed": {"-e", "-f"}, "awk": {"-F", "-v", "-f"}, "gawk": {"-F", "-v", "-f"}, "jq": {"-f", "--indent"}, "yq": set()}
 SSH_VALUES = {f"-{c}" for c in "bcDEeFIiJLlmOopQRSWw"}
+GIT_GREP_VALUES = {"--max-count", "--max-depth", "--threads", "--context", "--after-context", "--before-context"}
+GH_VALUES = {"-R", "--repo", "-H", "--header", "-q", "--jq", "--hostname", "-b", "--body", "-t", "--title", "--subject", "-F", "--body-file", "-A", "--author-email",
+             "--match-head-commit", "-p", "--preview", "--input", "--cache"}
+MERGE_SWITCHES = re.compile(r"-[smrd]+|--(squash|merge|rebase|delete-branch|auto|disable-auto|admin)")  # gh pr merge에서 값을 받지 않는다
+NAMES_ONLY = {"-q": "quiet", "-c": "count", "-l": "files-with-matches", "-L": "files-without-match", "--name-only": "files-with-matches"}
 DOCKER_VALUES = {"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index"}
 COMMON_VALUES = {"--token", "--access-token", "--auth-token", "--api-key", "--password", "--registry"}
 VALUES = {  # 다음 단어를 값으로 받는 옵션
@@ -124,6 +129,36 @@ def _secret_file(path):
     if re.search(r"[*?\[]", name) and len(re.sub(r"[*?\[\]]", "", name)) > 2 and any(fnmatchcase(s, name) for s in SAMPLES):
         return True
     return any(fnmatchcase(name, p) for p in SECRET_FILES) or any(fnmatchcase("/" + path, p) for p in SECRET_PATHS)
+
+
+def git_secret(text):
+    """git에 준 경로나 HEAD:경로가 비밀값 파일인지. :!와 :(exclude)는 빼라는 뜻이다."""
+    if m := re.match(r":\(([^)]*)\)|:([/!^]+):?", text):
+        magic, path = (m[1] or "").split(","), text[m.end():]
+        return "exclude" not in magic and not set("!^") & set(m[2] or "") and secret_file(path.lower() if "icase" in magic else path)
+    return secret_file(text.rsplit(":", 1)[-1])
+
+
+def shows_content(sub, args):
+    """git show, diff, log 등이 파일 내용을 보여 주는지. --stat은 -p와 함께 쓰면 내용도 나온다."""
+    opts = {a.split("=")[0] for a in args[:args.index("--") if "--" in args else None] if a.startswith("-")}
+    if sub in ("blame", "annotate"):
+        return True
+    if sub == "cat-file":
+        return not {"-s", "-t", "-e"} & opts
+    if {"--name-only", "--name-status", "--quiet"} & opts:
+        return False
+    if any(re.match(r"-[pucUL]|--(patch(-with-\w+)?|unified|cc)$", o) for o in opts):
+        return True
+    return sub != "log" and not {"--stat", "--numstat", "--shortstat", "--raw", "--no-patch", "-s"} & opts
+
+
+def asks_help(args, i, merge):
+    """args[i]의 --help가 정말 도움말인지. 앞 단어가 값을 받는 옵션일 수 있으면 아니라고 본다."""
+    before = args[i - 1] if i else ""
+    if any(a.startswith("--help=") for a in args):
+        return False
+    return bool(merge and MERGE_SWITCHES.fullmatch(before)) or not (before.startswith("-") or re.search(rf"[${{*?\[{UNKNOWN}{CURRENT}]", before))
 
 
 def split_values(args, takes):
@@ -364,11 +399,15 @@ class Scan:
         if not args:
             return
         sub, args = args[0], args[1:]
+        if args[:1] == ["--help"] or args == ["-h"]:
+            return
         if self.closed(folder) and sub not in GIT_READ:
             yield "harness-files"
-        if sub in GIT_SHOW and not {"--stat", "--name-only", "--name-status", "--quiet", "--numstat", "--shortstat"} & set(args) and (sub != "log" or {"-p", "--patch"} & set(args)):
-            if any(secret_file(a.split(":", 1)[-1]) for a in args if not a.startswith(("-", ":!", ":^", ":("))):
+        if sub in GIT_SHOW and shows_content(sub, args):
+            if any(map(git_secret, (a[2:] if a.startswith("-L") else a for a in args if not a.startswith("-") or a.startswith("-L")))):
                 yield "secret"
+        if sub == "grep" and self.git_grep(args):
+            yield "secret"
         if "--no-verify" in options(args, "mFCct") or (sub == "commit" and any("n" in o for o in shorts(args, "mFCctS"))):
             yield "bypass"
         if sub in ("switch", "checkout"):
@@ -389,6 +428,33 @@ class Scan:
             yield "protected-push"
         if sub == "push" and any(a in ("heroku", "production", "dokku") for a in args[:3]):
             yield "deploy"
+
+    def git_grep(self, args):
+        """추적하는 비밀값 파일의 내용을 보여 주는 검색. 파일 이름이나 개수만 보여 주면 아니다. -O는 찾은 파일을 통째로 연다."""
+        names, pager, given = set(), False, False
+        plain, args = [], list(args)
+        while args:
+            a = args.pop(0)
+            if a == "--":
+                plain += args
+                break
+            if not a.startswith("-") or a == "-":
+                plain.append(a)
+            elif a.startswith("--"):
+                pager = pager or a.startswith("--op")
+                name = a[5:] if a.startswith("--no-") else a[2:]
+                name = NAMES_ONLY.get("--" + name, name)
+                if name in NAMES_ONLY.values():
+                    names = names - {name} if a.startswith("--no-") else names | {name}
+                if a in GIT_GREP_VALUES:
+                    args = args[1:]
+            else:  # 묶은 옵션은 값을 받는 글자에서 끝나고, 뒤에 붙은 것이 없으면 다음 단어가 값이다
+                flags, takes, value = re.match(r"-([^efABCmO]*)([efABCmO]?)(.*)", a, re.S).groups()
+                names = names | {NAMES_ONLY["-" + c] for c in flags if c in "qclL"}
+                pager, given = pager or takes == "O", given or takes in ("e", "f")
+                if takes and takes != "O" and not value:
+                    args = args[1:]
+        return (pager or not names) and any(map(git_secret, plain[0 if given else 1:]))
 
     def protected_push(self, args, folder):
         flags, names, args = set(), [], list(args)
@@ -419,12 +485,17 @@ class Scan:
         plain, method, i = [], None, 0
         while i < len(args):
             a = args[i]
-            if a in ("-R", "--repo", "-H", "--header", "-q", "--jq", "--hostname", "-b", "--body", "-t", "--title", "-F", "--body-file") and plain[:1] != ["auth"]:
+            if (a == "--help" or a == "-h" and plain[:1] != ["auth"]) and asks_help(args, i, plain[:2] == ["pr", "merge"]):  # auth의 -h는 호스트를 받는다
+                return
+            if a == "--":
+                plain += args[i + 1:]
+                break
+            if a in GH_VALUES and plain[:1] != ["auth"]:
                 i += 1
-            elif a in ("-X", "--method"):
+            elif a in ("-X", "-iX", "--method"):
                 i += 1
                 method = args[i].upper() if i < len(args) else None
-            elif m := re.fullmatch(r"(?:-X|--method=)(\w+)", a):
+            elif m := re.fullmatch(r"(?:-i?X=?|--method=)(\w+)", a):
                 method = m[1].upper()
             elif not a.startswith("-"):
                 plain.append(a)
@@ -448,7 +519,7 @@ class Scan:
 
     def harness(self, args):
         pair = tuple(a for a in args if not a.startswith("-"))[:2]
-        if pair == ("guard", "uninstall"):
+        if pair == ("guard", "uninstall") and not {"--help", "-h"} & set(args):
             yield "uninstall"
         if self.ctx.worker and args and args[0] not in HARNESS_READ and pair not in HARNESS_READ_PAIRS and "--help" not in args:
             yield "worker-harness"
