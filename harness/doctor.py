@@ -88,6 +88,8 @@ def check_guard():
         return "fail", "설치된 harness가 없어져 모든 도구 호출이 막힙니다. 다시 설치하거나 harness guard uninstall로 끄세요."
     if lost := [f for slug in on for f in guard_hook.missing(slug)]:
         return "fail", "켜 두었는데 훅이 없는 폴더가 있습니다. harness guard install로 다시 넣으세요: " + ", ".join(lost)
+    if broken := guard_hook.all_projects(config.load()["state_dir"])[1]:
+        return "warn", f"project.json을 읽지 못해, 다른 폴더에서 이 프로젝트를 향한 명령을 등록한 규칙으로 보지 못합니다: {', '.join(broken)}"
     return "ok", ", ".join(on)
 
 

@@ -401,7 +401,13 @@ class OtherRepoTest(unittest.TestCase):
             "gh api graphql -f query='mutation { approveDeployments(input: {}) { x } }'", "gh api -X POST repos/acme/site/deployments -f ref=main",
             "gh api repos/acme/site/releases -f tag_name=v1", "gh api -X POST repos/acme/site/actions/workflows/deploy.yml/dispatches -f ref=main",
             "gh api repos/acme/site/actions/workflows/ci.yml/dispatches -f 'inputs[environment]=production'",
-            "gh api repos/acme/site/dispatches -f event_type=deploy"]
+            "gh api repos/acme/site/dispatches -f event_type=deploy",
+            'gh api -X POST "$BASE/actions/runs/12/pending_deployments" --input a.json', 'BASE=$(cat b); gh api -X POST "${BASE}/12/pending_deployments" -f state=approved',
+            'gh api -X POST "$(gh api repos/acme/site/actions/runs/12 -q .url)/pending_deployments" --input a.json', 'gh api "$API/repos/acme/site/releases" -f tag_name=v1',
+            'gh api -X POST "$REPO_API/actions/workflows/deploy.yml/dispatches" -f ref=main', "gh api -X POST repos/$R/releases -f tag_name=v1",
+            "Q='mutation { approveDeployments(input: {}) { x } }'; gh api graphql -f query=\"$Q\"",
+            "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { approveDeployments }\"}\nEOF",
+            "gh api graphql -f query=\"$(cat <<'EOF'\nmutation { approveDeployments }\nEOF\n)\""]
         self.check("ask", commands)
         self.check("ask", commands, projects=[])  # 등록한 프로젝트가 없어도 묻는다
         self.check("deny", commands, worker=True)
@@ -409,7 +415,8 @@ class OtherRepoTest(unittest.TestCase):
             f"gh api repos/acme/site/{approve}", f"gh api -X GET repos/acme/site/{approve} -f per_page=1", "gh api repos/acme/site/deployments",
             "gh api repos/acme/site/releases", "gh api repos/acme/site/issues/1/comments -f body=pending_deployments",
             "gh api -X POST repos/acme/site/actions/workflows/ci.yml/dispatches -f ref=main", "gh api -X POST repos/acme/product/dispatches -f event_type=ci",
-            "gh api graphql -f query='query { repository { deployments(first: 1) { nodes { id } } } }'"])
+            "gh api repos/acme/site/issues/3/comments -f body='approveDeployments 설명'", "gh api $E --jq '.[] | select(.body | contains(\"approveDeployments\"))'",
+            'gh api repos/acme/site/issues/3/comments -f body="$B/pending_deployments"', "gh api graphql -f query='query { repository { deployments(first: 1) { nodes { id } } } }'"])
 
     def test_rules_of_the_repo_named_in_the_command(self):
         self.check("ask", [
@@ -430,10 +437,12 @@ class OtherRepoTest(unittest.TestCase):
         self.check("allow", ['gh pr list -R "$X"', "gh api repos/$R/pulls"])
 
     def test_rules_of_the_folder_moved_into(self):
-        self.check("ask", ["cd /work/shop && ./go.sh", "cd /work/shop/api && gh workflow run ci.yml", "cd /work/shop && pay up",
+        self.check("ask", ["cd /work/shop && ./go.sh", "cd /work/shop/api && gh workflow run ci.yml", "cd /work/shop && pay up", "(cd /work/shop && ./go.sh)", "(cd /work/shop && bash -c './go.sh')", "cd /work/shop && (npm test) && ./go.sh",
+                           "cd /work/shop && x=$(cd /manager && pwd); ./go.sh", "cd /work/shop && eval './go.sh'", "cd /work/shop && find . -name a -exec true {} \\; && ./go.sh",
                            "cd /work/shop && gh api -X PATCH repos/{owner}/{repo}/issues/1"])
         self.check("deny", ["cd /work/shop && git push origin develop", "git -C /work/shop push origin develop"])
-        self.check("allow", ["./go.sh", "cd /work/site && ./go.sh", "cd /work/shopping && ./go.sh", "git push origin develop", "cd /work/shop && npm test"])
+        self.check("allow", ["./go.sh", "cd /work/site && ./go.sh", "cd /work/shopping && ./go.sh", "(cd /work/shop && npm test); ./go.sh", "(cd /work/shop && npm test); (./go.sh)",
+                             "(cd /work/shop && git pull); git push origin develop", 'x="$(cd /work/shop && pwd)"; ./go.sh', "bash -c 'cd /work/shop'; ./go.sh", "git push origin develop", "cd /work/shop && npm test"])
 
 
 class ToolTest(unittest.TestCase):
@@ -529,6 +538,22 @@ class HookTest(TempCase):
                                  ("gh api -X POST repos/o/none/actions/runs/1/pending_deployments", "ask")):
             with self.subTest(command):
                 self.assertEqual(self.hook(command, folder=folder)[1]["permissionDecision"], verdict)
+
+    def test_broken_project_blocks_only_its_own_sessions(self):
+        folder, file = self.tmp / "manager", self.state / "projects/sample/project.json"
+        folder.mkdir()
+        good = json.loads(file.read_text(encoding="utf-8"))
+        for text in ("<<<<<<< HEAD", "[]", json.dumps({**good, "schema": 99}), json.dumps({**good, "deploy_commands": None}), json.dumps({**good, "repo": 3})):
+            file.write_text(text, encoding="utf-8")
+            with self.subTest(text[:20]):
+                for command, verdict in (("ls", "allow"), ("gh workflow run ci.yml -R o/sample", "allow"), ("gh api -X POST repos/o/sample/actions/runs/1/pending_deployments", "ask")):
+                    self.assertEqual(self.hook(command, folder=folder)[1]["permissionDecision"], verdict)
+                self.assertEqual(guard_hook.all_projects(self.state)[1], ["sample"])
+        file.write_text("<<<<<<< HEAD", encoding="utf-8")
+        self.assertEqual(self.hook("ls")[0], 2)
+        with config.edit() as c:
+            c.update(guard_projects=["other"], guard_command=sys.executable)
+        self.assertEqual(doctor.check_guard()[0], "warn")
 
     def test_broken_input_blocks(self):
         for raw in ("", "{", "[]", "{}", '{"tool_name": "Bash", "tool_input": "x"}', '{"tool_name": "Bash", "tool_input": {"command": 3}}'):

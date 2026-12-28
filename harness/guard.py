@@ -96,7 +96,8 @@ MCP_PAID = re.compile(r"__(create_project|restore_project|create_branch_paid|buy
 
 DEPLOY_WORDS = re.compile(r"deploy|release|publish|prod", re.I)
 # 배포를 승인하거나 시작하는 GitHub API. 프로젝트에 등록하지 않아도 묻는다
-API_DEPLOY = re.compile(r"/actions/runs/[^/]+/(pending_deployments|deployment_protection_rule)/?$|/repos/[^/]+/[^/]+/(deployments|releases)/?$", re.I)
+API_DEPLOY = re.compile(r"/(pending_deployments|deployment_protection_rule)/?$|/repos/[^/]+/[^/]+/(deployments|releases)/?$", re.I)
+API_VALUES = GH_VALUES | {"-f", "--field", "--raw-field", "-X", "-iX", "--method", "--template"}
 API_START = re.compile(r"/repos/[^/]+/[^/]+(/actions/workflows/[^/]+)?/dispatches/?$", re.I)
 GRAPHQL_DEPLOY = re.compile(r"\b(approveDeployments|createDeployment)\b")
 
@@ -361,6 +362,7 @@ class Scan:
 
     def __init__(self, ctx):
         self.ctx, self.cwd, self.switched, self.vars = ctx, ctx.cwd, {}, {}
+        self.shells, self.fed = [], {}  # 들어온 괄호마다 (번호, 그 밖의 폴더), 치환 안에서 cat에 준 글
         self.found, self.loops, self.braces, self.lister = {}, set(), None, ""  # 파이프마다 find가 찾는 이름, for의 변수
 
     def value(self, text):
@@ -392,6 +394,10 @@ class Scan:
         if name == "gh":
             given = next((e.split("=", 1)[1] for e in reversed(env) if e.startswith("GH_REPO=")), None) or self.vars.get("GH_REPO")
             names = [given] if given else []
+            for path in api_paths(map(self.value, args)):
+                owner, repo = path.split("/")[2:4]
+                if not (owner in ("{owner}", ":owner") and repo in ("{repo}", ":repo")):  # 둘 다면 GH_REPO나 지금 폴더의 레포다
+                    names.append(f"{owner}/{repo}")
             for i, a in enumerate(args):
                 if a in ("-R", "--repo"):
                     names += args[i + 1:i + 2]
@@ -399,10 +405,6 @@ class Scan:
                     names.append(m[1] or m[2])
                 elif m := re.match(r"(?:https?://github\.com/|git@github\.com:)([^/]+/[^/?#]+)", self.value(a)):
                     names.append(m[1])
-                elif "api" in args[:i] and (path := api_path(self.value(a))):
-                    owner, repo = path.split("/")[2:4]
-                    if not (owner in ("{owner}", ":owner") and repo in ("{repo}", ":repo")):  # 둘 다면 GH_REPO나 지금 폴더의 레포다
-                        names.append(f"{owner}/{repo}")
         for text in map(self.value, names):
             text = re.sub(r"\.git$", "", text.rstrip("/")).casefold()
             unclear = re.search(rf"[{UNKNOWN}{QUOTED}{LISTED}{CURRENT}${{}}:*]", text.split("://")[-1].replace("github.com:", ""))
@@ -422,6 +424,12 @@ class Scan:
 
     def rules(self, cmd):
         """이 명령에 걸린 규칙 이름."""
+        while self.shells and self.shells[-1][0] not in cmd.subshell:
+            self.cwd = self.shells.pop()[1]
+        self.shells += [(n, self.cwd) for n in cmd.subshell[len(self.shells):]]
+        fed = self.fed.pop(cmd.level + 1, "")
+        if cmd.name == "cat" and cmd.stdin and len(cmd.words) == 1:
+            self.fed[cmd.level] = cmd.stdin
         if not cmd.after:
             self.found.pop(cmd.level, None)
         for e in cmd.env if not cmd.words else [w for w in cmd.words[1:] if ASSIGN.match(w)] if cmd.name in ("export", "local", "readonly") else []:
@@ -464,7 +472,7 @@ class Scan:
         if name == "git":
             yield from self.git(args)
         elif name == "gh":
-            yield from self.gh(args, aimed)
+            yield from self.gh(args, aimed, f"{cmd.stdin or ''} {fed}")
         elif name == "harness":
             yield from self.harness(args)
         elif re.fullmatch(r"python[\d.]*|py", name) and args[:2] == ["-m", "harness"]:
@@ -476,7 +484,7 @@ class Scan:
         elif name in ("fd", "fdfind") and (at := next((i for i, a in enumerate(args) if a in ("-x", "--exec", "-X", "--exec-batch")), None)) is not None:
             names = self.names(name, args[:at], Command(args), [])
             inner = [w.replace("{}", names[0]) if names else w for w in args[at + 1:]] + ([] if any("{}" in a for a in args) else names)
-            for c in expand([Command(inner)]):
+            for c in expand([Command(inner, subshell=tuple(n for n, _ in self.shells))]):
                 yield from self.rules(c)
         elif name == "for" and args:
             self.loops.add(args[0])
@@ -505,7 +513,7 @@ class Scan:
                     if w in (";", "+"):
                         break
                     inner += found if w == "{}" else [w.replace("{}", found[0]) if found else w]
-                for c in expand([Command(inner)]):
+                for c in expand([Command(inner, subshell=tuple(n for n, _ in self.shells))]):
                     yield from self.rules(c)
         self.found[level] = found
 
@@ -708,7 +716,7 @@ class Scan:
     def protected(self, aimed):
         return self.ctx.protected | {p.base for p in aimed}
 
-    def gh(self, args, aimed=()):
+    def gh(self, args, aimed=(), given=""):
         plain, method, i = [], None, 0
         while i < len(args):
             a = args[i]
@@ -737,16 +745,18 @@ class Scan:
             yield "deploy"
         if plain[:1] == ["api"]:
             text = " ".join(args)
+            if "graphql" in plain:  # 변수나 heredoc으로 준 질의도 본다
+                text = " ".join([text, *map(self.value, args), given])
             sends = method not in (None, "GET") or (method is None and any(re.match(r"-[fF]|--(raw-)?field|--input", a) for a in args))
             if sends and re.search(r"/pulls/[^/\s]+/merge\b|/merges\b", text) or re.search(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch", text):
                 yield "merge"
             ref = re.search(r"/git/refs/heads/([^\s?]+)", text)
             if sends and ref and ref[1] in self.protected(aimed):
                 yield "protected-push"
-            paths = [p for p in (api_path(self.value(a)) for a in plain[1:]) if p]
+            paths = api_paths(map(self.value, args))
             starts = any(API_START.search(p) for p in paths) and DEPLOY_WORDS.search(" ".join(
                 [p.split("/", 4)[-1] for p in paths] + [a for a in args if not api_path(self.value(a))]))
-            if sends and (starts or any(API_DEPLOY.search(p) for p in paths)) or GRAPHQL_DEPLOY.search(text):
+            if sends and (starts or any(API_DEPLOY.search(p) for p in paths)) or "graphql" in plain and GRAPHQL_DEPLOY.search(text):
                 yield "deploy"
 
     def harness(self, args):
@@ -790,10 +800,23 @@ class Scan:
 def api_path(text):
     """gh api가 받는 레포 주소를 /repos/<owner>/<repo>/... 모양으로 맞춘다. 레포 주소가 아니면 빈 글이다."""
     text = re.sub(r"^https?://[^/]+(/api/v3)?", "", text).split("?")[0].split("#")[0]
+    if m := re.match(rf"[^/=]*{UNKNOWN}[^/=]*(?=/|$)(?:/repos(?=/))?(.*)", text):  # 앞부분이 모르는 변수다
+        text = m[1] if re.match(r"/[^/]+/[^/]+/", m[1]) and "/repos/" in text else f"/{UNKNOWN}/{UNKNOWN}{m[1]}"
+        return f"/repos{text}"
     text = "/" + text.lstrip("/")
+    text = re.sub(rf"(?i)^/repos/[^/]*{UNKNOWN}[^/]*(?=/(actions|deployments|releases|dispatches)(/|$))", f"/repos/{UNKNOWN}/{UNKNOWN}", text)
     if m := re.match(r"/repositories/([^/]+)(.*)", text, re.I):  # 번호로는 어느 레포인지 모른다
         return f"/repos/{UNKNOWN}/{m[1]}{m[2]}"
     return text if re.match(r"/repos/[^/]+/[^/]+", text, re.I) else ""
+
+
+def api_paths(args):
+    """gh api가 부르는 레포 주소들. 옵션의 값으로 준 글은 주소로 보지 않는다."""
+    args = list(args)
+    if "api" not in args:
+        return []
+    plain, _ = split_values(args[args.index("api") + 1:], API_VALUES)
+    return [p for p in map(api_path, plain) if p]
 
 
 def only_looks(name, args, flags):
