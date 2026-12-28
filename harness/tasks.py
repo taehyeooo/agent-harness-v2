@@ -250,6 +250,12 @@ def end_session(w, runner):
         return False
 
 
+def open_runs(slug, task):
+    """세션이 남아 있을 수 있는 실행. 답을 보내다가 꺼지면 끝났다고 적혀 있어도 세션은 다시 일하고 있다."""
+    known = config.workers()
+    return [r for r in task["runs"] if r["state"] in LIVE or key(slug, task["id"], r) in known]
+
+
 def branch_folder(repo, branch):
     """이 브랜치를 이미 펼쳐 둔 작업 폴더. 시작하다 실패한 폴더를 이어 쓴다."""
     path = None
@@ -293,16 +299,22 @@ def launch(store, slug, task, run, runner, text, folder):
     """
     tid, k = task["id"], key(slug, task["id"], run)
     w = {"path": None, "role": run["role"], "runner": runner.name, "handle": None}
+
+    def check_mine():
+        if find_run(get(store, slug, tid), run["id"])["state"] != "starting":
+            raise Refused("시작하는 동안 다른 명령이 이 작업을 바꿨습니다.")
     config.set_worker(k, w)
+    tried = False
     try:
         path = w["path"] = folder()
         config.set_worker(k, w)
+        check_mine()  # 같은 폴더를 새 워커가 쓰고 있으면 건드리지 않는다
         report = Path(path) / ".harness" / "report.md"
         if report.exists():  # 예전 워커의 보고서를 새 결과로 착각하지 않게 한다
             report.replace(report.with_name(f"report-before-{run['id']}.md"))
         file = write_local(path, "brief.md", text)
-        if find_run(get(store, slug, tid), run["id"])["state"] != "starting":
-            raise Refused("시작하는 동안 다른 명령이 이 작업을 바꿨습니다.")
+        check_mine()
+        tried = True
         w["handle"] = runner.start(path, file, f"{slug} {tid} {task['title']}", run["agent"])
         config.set_worker(k, w)
         with edit(store, slug, tid, "워커 실행 중") as task:
@@ -311,7 +323,10 @@ def launch(store, slug, task, run, runner, text, folder):
                 raise Refused("시작하는 동안 다른 명령이 이 작업을 바꿨습니다.")
             mine["state"] = "running"
     except Exception as e:
-        stopped = end_session(w, runner)
+        now_task = get(store, slug, tid)
+        # 번호를 모르면 폴더로 찾는데, 새 워커가 그 폴더를 쓰면 누구의 세션인지 알 수 없다
+        taken = not w["handle"] and any(r["state"] in LIVE and r["id"] != run["id"] and r["role"] == run["role"] for r in now_task["runs"])
+        stopped = not tried or (not taken and end_session(w, runner))
         with edit(store, slug, tid, "시작 실패") as task:
             mine, was_mine = find_run(task, run["id"]), False
             if mine["state"] == "starting" and stopped:
@@ -322,8 +337,11 @@ def launch(store, slug, task, run, runner, text, folder):
         if not stopped:
             raise Refused(f"워커를 시작하다 실패했고 세션이 남았는지 확인하지 못했습니다. 직접 확인한 뒤 --replace로 다시 시작하세요.\n{e}") from e
         if not was_mine:  # 다른 명령이 이 작업을 맡았다
-            config.drop_worker(k)
-            raise
+            if task["status"] not in CLOSED:
+                config.drop_worker(k)
+                raise
+            notes = clean_up(store, slug, task, runner)  # 그만둔 쪽은 이 폴더를 몰랐다
+            raise Refused("\n".join([str(e), *notes])) from e
         raise HarnessError(f"워커를 시작하지 못했습니다. 작업 폴더는 다음 시작 때 이어 씁니다.\n{e}") from e
 
 
@@ -378,11 +396,15 @@ def deliver(store, slug, tid, runner):
     if not w or not w["handle"] or not Path(w["path"]).is_dir():
         raise Refused(f"예전 워커가 없습니다. harness task start {slug} {tid} --replace로 새 워커에게 맡기세요.")
     file = write_local(w["path"], "request.md", request_text(store, slug, task))
-    config.set_worker(k, {"handle": runner.send(w["handle"], f"{slug} {tid} 이어서 할 일", file)})
+    sent, handle = task["request"], runner.send(w["handle"], f"{slug} {tid} 이어서 할 일", file)
     with edit(store, slug, tid, "요청 전달") as task:
-        find_run(task, run["id"])["state"] = "running"
-        task["request"] = None
-        log(task, "워커에 전달")
+        if mine := task["status"] == "running" and last_run(task, "implement")["id"] == run["id"]:
+            config.set_worker(k, {**w, "handle": handle})
+            find_run(task, run["id"])["state"] = "running"
+            task["request"] = None if task["request"] == sent else task["request"]
+            log(task, "워커에 전달")
+    if not mine:  # 멈춤은 오래 걸릴 수 있어 잠금 밖에서 한다
+        raise Refused("보내는 동안 다른 명령이 이 작업을 바꿨습니다." + ("" if runner.stop(handle) else " 워커가 멈췄는지 직접 확인하세요."))
 
 
 def require_finished(slug, tid, run, runner, gone):
@@ -450,9 +472,9 @@ def unsaved(store, slug, task, path):
     known = [c for c in known if not run_git(path, "rev-parse", "-q", "--verify", f"{c}^{{commit}}", check=False).returncode]
     if run_git(path, "rev-list", "-n1", "HEAD", "--not", "--remotes", *known).stdout.strip():
         return "올리지 않은 커밋이"
-    report = Path(path) / ".harness" / "report.md"
-    if report.exists() and (text := report.read_text(encoding="utf-8")).strip():
-        if not task["report_file"] or store.read(f"projects/{slug}/{task['report_file']}")["text"] != text:
+    saved = {store.read(f)["text"] for f in store.files(f"{slug}/reports/{task['id']}-*.json")}
+    for report in Path(path, ".harness").glob("report*.md"):  # 새 워커로 바꿀 때 이름을 바꾼 보고서도 본다
+        if (text := report.read_text(encoding="utf-8")).strip() and text not in saved:
             return "기록하지 않은 보고서가"
     return None
 
@@ -492,9 +514,8 @@ def cancel(store, slug, tid, runner, reason, gone=False):
     task = get(store, slug, tid)
     if task["status"] in CLOSED:
         raise Refused(f"이미 끝난 작업입니다: {task['status']}. 남은 폴더는 harness task clean {slug} {tid}로 정리합니다.")
-    for run in task["runs"]:
-        if run["state"] in LIVE:
-            stop_run(slug, tid, run, runner, gone)
+    for run in open_runs(slug, task):
+        stop_run(slug, tid, run, runner, gone)
     with edit(store, slug, tid, "그만둠") as task:
         for run in task["runs"]:
             run["state"] = "failed" if run["state"] in LIVE else run["state"]
