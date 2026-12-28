@@ -192,7 +192,64 @@ class TableTest(unittest.TestCase):
                 self.assertEqual(guard.decide("Bash", {"command": f"rm {p}"}, c)[0], "deny")
 
     def test_outline_has_no_arguments(self):
+        for command, name in (("kubectl --token abc123 get pods", "kubectl get"), ("fly --access-token abc123 status", "fly status"),
+                              ("kubectl --new-option abc123 get pods", "kubectl"), ("rsync -a dist/ me@h:/srv", "rsync")):
+            self.assertEqual(guard.outline(command), name)
         self.assertEqual(guard.outline("export DB_PASS=hunter2; mysql -phunter2 && git -C a push origin main"), "export; mysql; git push")
+
+
+    def test_upload_target_with_options_after_it(self):
+        self.check("ask", [
+            "aws s3 sync dist s3://b --exclude '*.map'", "aws s3 sync dist s3://b --delete --cache-control max-age=60", "aws s3 sync dist s3://b --acl public-read",
+            "aws s3 sync --exclude '*.map' dist s3://b", "aws s3 sync dist s3://b --new-option x", "aws s3 sync s3://a s3://b", "aws s3 sync dist $BUCKET",
+            "rsync -avz dist/ me@h:/srv --exclude node_modules", "rsync -avz dist/ me@h:/srv -e ssh", "scp -i key app.jar me@h:/srv"])
+        self.check("allow", ["aws s3 sync s3://b ./l --exclude '*.map'", "rsync -avz -e ssh me@h:/srv/log ./", "scp me@h:/srv/log ."])
+
+    def test_names_left_out_of_find(self):
+        self.check("allow", [
+            "find . -name '*.ts' -not -name '.env*' | xargs cat", "find . -name '*.ts' ! -name '.env*' -exec cat {} \\;",
+            "find . -name .env; ls *.ts | xargs cat", "find . -name .env || ls | xargs cat", "find . -path ./.env -prune -o -name '*.ts' -print | xargs grep foo"])
+        self.check("deny", ["find . -name .env | xargs -I{} cat {}", "find . -name .env | head -1 | xargs cat", "find . -name .env | xargs cat $(echo -n)",
+                            "find . -name a -o -name .env | xargs cat", "find . -name .env |& xargs cat"])
+
+    def test_search_that_shows_only_names(self):
+        self.check("allow", ["rg --files -g '.env*'", "rg --files --hidden -g '.env*' .", "grep -rL --include=.env KEY .", "git diff --quiet .env"])
+        self.check("deny", ["rg -L -g .env KEY", "git diff .env"])
+
+    def test_escaped_text_in_open_heredoc(self):
+        self.check("allow", [
+            "gh pr create --title x --body \"$(cat <<EOF\n- \\`gh pr merge 3\\` 막기\nEOF\n)\"", "cat > n.md <<EOF\n- \\`cat .env 파일\\` 막기\nEOF",
+            "cat > n.md <<EOF\n\\$(cat .env) 막기\nEOF", "cat <<EOF\n`date` gh pr merge 1 `pwd`\nEOF"])
+        self.check("deny", ["cat <<EOF\n\\`x\\` `gh pr merge 1`\nEOF", "cat <<EOF\n`date` $(cat .env)\nEOF"])
+
+    def test_commands_sent_to_ssh_by_heredoc(self):
+        self.check("ask", ["ssh h <<'EOF'\ncd /srv\ndocker compose up -d\nEOF", "ssh h bash -s <<'EOF'\n./deploy.sh\nEOF"])
+        self.check("deny", ["ssh h <<'EOF'\ncat /srv/.env\nEOF", "docker exec -i x sh <<'EOF'\ncat .env\nEOF"])
+        self.check("allow", ["ssh h <<'EOF'\nuptime\nEOF", "ssh h 'cat > a.txt' <<'EOF'\ncat .env\nEOF", "ssh h './deploy.sh --dry-run'"])
+
+    def test_branch_kept_in_a_variable(self):
+        self.check("allow", ['b=$(git branch --show-current)\ngit checkout main\ngit pull\ngit push origin "$b"',
+                             'b=$(git branch --show-current); git checkout main && git pull && git checkout "$b" && git push'])
+        self.check("deny", ['git checkout main; b=$(git branch --show-current); git push origin "$b"'])
+
+    def test_loop_variables(self):
+        self.check("allow", ['for pat in a b; do echo "== $pat"; rg "$pat"; done', 'for token in a b; do echo "$token"; done'])
+        self.check("deny", ["echo $token", "echo $PAT", "echo $GH_PAT"])
+
+    def test_tools_under_other_names(self):
+        self.check("ask", ["yarn workspace web deploy", "yarn workspace web run deploy", "npx eas-cli submit", "npx eas-cli@latest update --channel production",
+                           "npx firebase-tools deploy", "kubectl --token abc apply -f x", "firebase --token abc deploy", "npm --registry https://r publish"])
+        self.check("allow", ["yarn workspace web build", "yarn workspace deploy build"])
+
+    def test_registered_script_with_host_option(self):
+        self.check("ask", ["./deploy.sh -h prod.example.com"])
+        self.check("allow", ["./deploy.sh --help", "terraform apply -h"])
+
+    def test_quotes_and_shifts_do_not_hide_commands(self):
+        self.check("deny", ["git commit -m $'don\\'t' && git push origin main", "(( x = 1 << 2 ))\ngit push origin main",
+                            "for ((i=0; i<3; i++)); do gh pr merge $i; done", "((ls); gh pr merge 1)", "if (( 1 << 2 )); then gh pr merge 1; fi",
+                            "(( x = $(gh pr merge 1) ))"])
+        self.check("allow", ["git commit -m $'gh pr merge\\n' && ls", "echo $((1<<2)); ls"])
 
 
 class ToolTest(unittest.TestCase):
@@ -238,11 +295,14 @@ class MaskTest(unittest.TestCase):
         self.assertEqual(guard_hook.mask("npm test"), "npm test")
 
     def test_long_words_are_fast(self):
-        start = time.perf_counter()
+        start = time.process_time()  # 다른 프로그램이 바빠도 흔들리지 않는다
         for word in ("aB3", "token", "token=", "a-"):
             guard_hook.mask("echo " + word * 20000)
             guard.decide("Bash", {"command": "echo " + word * 20000}, ctx())
-        self.assertLess(time.perf_counter() - start, 5)
+        self.assertLess(time.process_time() - start, 5)
+        self.assertEqual(bash("jq -r --arg d x '" + "{number,title,state,url} | " * 40 + "' a.json"), "allow")
+        self.assertEqual(bash("cat " + "{a,b,c,d}" * 40), "allow")
+        self.assertLess(time.process_time() - start, 5)
 
 
 class HookTest(TempCase):

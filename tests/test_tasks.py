@@ -251,6 +251,60 @@ class StartTest(TaskCase):
                 self.start(tid)
             self.assertEqual(len(self.living()) - before, 1 if tid == "T1" else 0)
 
+    def during_prepare(self, action):
+        """작업 폴더를 만든 직후에 다른 명령이 끼어든다."""
+        self.add()
+        real = self.runner.prepare
+
+        def prepare(*args):
+            self.runner.prepare = real
+            self.folder = Path(real(*args))
+            action()
+            return str(self.folder)
+        self.runner.prepare = prepare
+        with self.assertRaises(HarnessError):
+            self.start()
+
+    def test_replaced_start_leaves_the_new_worker_alone(self):
+        def replace():
+            self.start(replace=True)
+            self.brief = (self.folder / ".harness/brief.md").read_text(encoding="utf-8")
+        self.during_prepare(replace)
+        self.assertEqual(self.runner.status(self.worker()["handle"]), "working")
+        self.assertEqual([r["state"] for r in self.task()["runs"]], ["replaced", "running"])
+        self.assertEqual((self.folder / ".harness/brief.md").read_text(encoding="utf-8"), self.brief)
+
+    def test_unknown_session_is_not_guessed_after_replace(self):
+        self.add()
+        real = self.runner.start
+
+        def start(*args):
+            self.runner.start = real
+            self.start(replace=True)
+            raise HarnessError("응답 없음")
+        self.runner.start = start
+        with self.assertRaisesRegex(Refused, "확인하지 못했습니다"):
+            self.start()
+        self.assertEqual(self.runner.status(self.worker()["handle"]), "working")
+
+    def test_cancel_during_prepare_leaves_no_folder(self):
+        self.during_prepare(lambda: tasks.cancel(self.store, "sample", "T1", self.runner, "그만"))
+        self.assertFalse(self.folder.exists())
+        self.assertEqual(config.workers(), {})
+
+    def test_change_right_before_session_starts_nothing(self):
+        self.add()
+        real = tasks.write_local
+
+        def write(*args):
+            f = real(*args)
+            tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+            return f
+        with mock.patch.object(tasks, "write_local", write), mock.patch.object(self.runner, "start") as start:
+            with self.assertRaises(HarnessError):
+                self.start()
+        start.assert_not_called()
+
     def test_replace_without_record_needs_gone(self):
         self.add()
         self.start()
@@ -369,6 +423,17 @@ class FinishTest(TaskCase):
         self.assertTrue(path.exists())
         self.assertEqual(tasks.cancel(self.store, "sample", "T2", self.runner, "그만"), [])
         self.assertFalse(path.exists())
+
+    def test_replaced_report_is_not_lost(self):
+        tid = self.add(kind="report", owned_paths=None)
+        self.start(tid)
+        self.assertIn(f"harness task finish sample {tid}\n", self.ok("status") + "\n")
+        folder = Path(self.worker(tid)["path"])
+        (folder / ".harness/report.md").write_text("쓰던 보고서", encoding="utf-8")
+        self.start(tid, replace=True)
+        notes = tasks.cancel(self.store, "sample", tid, self.runner, "그만")
+        self.assertIn("보고서", notes[0])
+        self.assertTrue(folder.exists())
 
     def test_cancel_with_gone(self):
         with mock.patch.object(self.runner, "stop", return_value=False):

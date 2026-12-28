@@ -19,6 +19,16 @@ def table(head, rows):
     return "\n".join(lines + ["| " + " | ".join(map(cell, r)) + " |" for r in rows])
 
 
+def findings(rows):
+    return table(("심각도", "위치", "문제", "상황"), [(f["severity"], f["location"], f["summary"], f["scenario"]) for f in rows])
+
+
+def problems(review):
+    """검증 결과에서 실패한 검사와 지적."""
+    failed = [(c["id"], c["evidence"]) for c in review["checks"] if c["result"] == "fail"]
+    return ([table(("번호", "실패한 근거"), failed)] if failed else []) + ([findings(review["findings"])] if review["findings"] else [])
+
+
 def fill(name, **values):
     """틀의 {{이름}}을 한 번만 바꾼다. 값 속의 {{이름}}은 건드리지 않는다."""
     text, out = template(name), []

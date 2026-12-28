@@ -33,7 +33,7 @@
 
 - `result`는 `pass`, `fail`, `skip` 중 하나다. `evidence`에는 실행한 것과 나온 결과를 적는다.
 - `findings`가 없으면 빈 목록으로 둔다. 있으면 한 항목은 이렇게 적는다.
-  `{"severity": "high", "area": "correctness", "location": "파일:줄", "summary": "무엇이 문제인지", "scenario": "어떤 상황에서 어떻게 잘못되는지"}`
+  `{{finding}}`
 - `severity`는 `high`, `medium`, `low` 중 하나다. 실제로 잘못된 결과가 나오면 `high`다.
 - `area`는 `correctness`, `tests`, `security`, `rules` 중 하나다.
 

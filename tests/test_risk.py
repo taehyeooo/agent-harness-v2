@@ -19,14 +19,22 @@ class ScoreTest(unittest.TestCase):
 
     def test_kinds(self):
         table = {
-            "판정 장치": [".github/workflows/ci.yml", ".github/CODEOWNERS", ".githooks/commit-msg", "harness/templates/common.md", "harness/github.py", "harness/tasks.py", "harness/risk.json"],
+            "판정 장치": [".github/workflows/ci.yml", ".github/CODEOWNERS", ".githooks/commit-msg", "harness/templates/common.md", "harness/github.py", "harness/tasks.py", "harness/risk.json", "harness/decisions.py", "harness/brief.py", "harness/projects.py", "harness/runners/orca.py"],
             "에이전트 규칙": ["CLAUDE.md", "app/AGENTS.md", ".claude/settings.json", "docs/CLAUDE.md", "AGENTS.override.md", ".agents/a.md", "skills/x/SKILL.md", ".cursorrules",
-                         ".github/copilot-instructions.md", ".github/instructions/a.md"],
+                         ".github/copilot-instructions.md", ".github/instructions/a.md", ".windsurfrules", ".github/prompts/a.prompt.md", ".github/agents/a.agent.md",
+                         ".github/chatmodes/a.chatmode.md", ".windsurf/rules/a.md", ".clinerules", ".clinerules/a.md", ".roo/rules/a.md", ".kiro/steering/a.md", ".gemini/styleguide.md",
+                         ".opencode/agent/a.md", ".junie/guidelines.md", "AGENT.md", "QWEN.md", ".claude-plugin/plugin.json", "hooks/hooks.json", "agents/a.md", "commands/a.md",
+                         "plugins/x/agents/a.md", "plugins/x/commands/b.md", "skills/x/references/a.md", "plugins/x/skills/y/a.md"],
             "민감한 코드": ["src/auth/login.ts", "src/payment/pay.ts", "db/migrations/001.sql", "supabase/migrations/1.sql",
-                       "deploy/run.sh", "src/main/java/PaymentService.java", "src/PaymentAttest.java", ".env.test.local", "tests/.env", ".env.example"],
-            "설정과 의존성": ["package.json", "Dockerfile", "app/build.gradle", "requirements.txt", "requirements/prod.txt", "constraints.txt", "CMakeLists.txt", "tsconfig.json"],
-            "일반 코드": ["src/order.ts", "a.py", "docs/build.js", "src/Latest.kt", "src/main/java/Contest.java", "src/author.ts", "src/latest.py", "templates/.github/workflows/ci.yml"],
-            "문서와 테스트": ["README.md", "docs/a.md", "tests/auth/test_login.py", "src/pay.test.ts", "src/test/java/PayTest.java", "img/a.png"],
+                       "deploy/run.sh", "src/main/java/PaymentService.java", "src/PaymentAttest.java", ".env.test.local", "tests/.env", ".env.example", "a.p12", "a.keystore", "id_rsa", "id_ed25519",
+                       "id_ecdsa.pub", "tests/fixtures/server.key", "tests/fixtures/a.pem", "tests/release.jks", "AuthKey.p8", "cert.pfx", ".npmrc", ".netrc", "credentials.txt",
+                       "secrets.txt", "tests/credentials.json", "tests/service-account.json"],
+            "설정과 의존성": ["package.json", "Dockerfile", "app/build.gradle", "requirements.txt", "requirements/prod.txt", "constraints.txt", "CMakeLists.txt", "tsconfig.json", "dev-requirements.txt", "requirements.in",
+                       "api/requirements/dev.in", "runtime.txt", "Pipfile", "Pipfile.lock", "setup.py", "pubspec.yaml", "composer.json", "gradle/libs.versions.toml", "Package.swift",
+                       "Package.resolved", "bun.lockb"],
+            "일반 코드": ["src/order.ts", "a.py", "docs/build.js", "src/Latest.kt", "src/main/java/Contest.java", "src/author.ts", "src/latest.py", "src/agents/run.ts", "templates/.github/workflows/ci.yml"],
+            "문서와 테스트": ["README.md", "docs/a.md", "tests/auth/test_login.py", "src/pay.test.ts", "src/test/java/PayTest.java", "img/a.png", "docs/requirements/login.md", "docs/requirements/screens.png",
+                        "src/pay.test.mjs", "src/__snapshots__/pay.test.ts.snap", "docs/agents/a.md"],
         }
         for kind, names in table.items():
             for name in names:
@@ -62,6 +70,14 @@ class ScoreTest(unittest.TestCase):
         r = risk.score([f("docs/old.txt", 0, previous_filename="tests/test_login.py", status="renamed")])
         self.assertEqual(r["score"], 20)
         self.assertIn("test_login.py", r["reasons"][-1][1])
+
+    def test_test_renamed_inside_test_folder(self):
+        for old, new, lost in (("tests/test_login.py", "tests/login_old.py", True), ("tests/test_login.py", "tests/test_login.py.bak", True),
+                               ("src/pay.test.ts", "src/pay.test.ts.md", True), ("tests/test_login.py", "tests/test_sign_in.py", False),
+                               ("tests/helpers.py", "tests/tools.py", False), ("src/pay.test.ts", "src/__tests__/pay.ts", False)):
+            with self.subTest(new):
+                text = str(risk.score([f(new, 0, previous_filename=old, status="renamed")])["reasons"])
+                self.assertEqual("테스트가 아닌 이름" in text, lost)
 
     def test_project_paths_only_add(self):
         self.assertEqual(self.kind("src/order/a.ts", ["src/order/"]), "민감한 코드")
@@ -164,6 +180,13 @@ class VerdictTest(VerifyCase):
             self.assertIn("harness task done", self.ok("risk", "sample", "T1"))
             self.assertTrue(json.loads(self.ok("risk", "sample", "T1", "--json"))["verdict_stale"])
             self.assertIn("무효", self.ok("verify", "show", "sample", "T1"))
+
+    def test_stale_notice_names_a_command_that_works(self):
+        self.judge([f("CLAUDE.md")], findings=[FINDING])
+        with self.info(headRefOid="1" * 40):
+            out = self.ok("verify", "show", "sample", "T1")
+        self.assertIn("harness status", out)
+        self.assertNotIn("harness verify start", out)
 
     def test_show_works_without_network(self):
         self.judge([f("CLAUDE.md")])

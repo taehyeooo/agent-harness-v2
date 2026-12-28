@@ -1,7 +1,7 @@
 """사용자가 정할 결정. 묻는 동안 작업을 막고, 답에 맞게 푼다."""
 import re
 
-from harness import projects, tasks
+from harness import brief, projects, tasks
 from harness.store import HarnessError, Refused, SCHEMA
 
 EFFECTS = {
@@ -87,7 +87,14 @@ def text_of(d):
 
 
 def settled(store, slug, tid):
-    return [text_of(d) for _, d in all_decisions(store, slug) if d["task"] == tid and d["answer"] is not None]
+    texts = []
+    for _, d in all_decisions(store, slug):
+        if d["task"] == tid and d["answer"] is not None:
+            texts.append(text_of(d))
+            if d.get("dismissed"):
+                wrong = brief.problems(store.read(f"projects/{slug}/{d['dismissed']}"))
+                texts.append("\n\n".join(["사용자가 아래 지적은 틀렸다고 정했다. 새 근거 없이 다시 지적하거나 고치지 않는다.", *wrong]))
+    return texts
 
 
 def ask(store, slug, data, tid=None, runner=None):
@@ -129,7 +136,10 @@ def answer(store, slug, did, text, effect, runner):
             raise Refused(f"이미 답한 결정입니다: {did}")
         effect = effect or (picked(d, text) or {}).get("effect", "resume")
         if d["task"]:
-            check_effect(tasks._require(tx.read(tasks.rel(slug, d["task"])), d["task"]), effect)
+            task = tasks._require(tx.read(tasks.rel(slug, d["task"])), d["task"])
+            check_effect(task, effect)
+            if effect == "dismiss":
+                d["dismissed"] = task["verdict"]["review"]["file"]
         d.update(answer=text.strip(), effect=effect, answered_at=tasks.now())
         tx.write(rel(slug, did), d)
     if not d["task"] or effect == "cancel":
@@ -192,12 +202,15 @@ def apply(store, slug, tx, task, d):
             tasks.request_fix(task)
         target = "running"
     elif effect == "dismiss":  # 떨어진 결과 그대로 다시 낼 수 있게 한다
-        task["rejected"] = task["request"] = None
+        task["rejected"] = [r for r in tasks.rejected(task) if r != tasks.result_of(task)]
+        verdict["dismissed"] = True
+        old = task["request"]  # 아직 전하지 않은 다른 답은 남긴다
+        task["request"] = {**old, "kind": "answer"} if old and old["note"] else None
     elif effect == "reject":
         target = "running"
         if not tasks.fixes_left(task):
             task["extra_rounds"] += 1
-        task["rejected"] = tasks.result_of(task)
+        tasks.reject(task)
         tasks.request_fix(task)
     elif effect == "accept_skip":
         target = "passed"
