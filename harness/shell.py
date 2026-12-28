@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 QUOTED = "\ue000"  # 작은따옴표나 역슬래시로 글자가 된 $
 UNKNOWN = "\ue001"  # 실행해 봐야 아는 값
+LISTED = "\ue003"  # <( )로 받은 결과. 이름이 아니라 내용이다
 CURRENT = "\ue002"  # 현재 브랜치 이름
 ASKS_BRANCH = (["git", "branch", "--show-current"], ["git", "rev-parse", "--abbrev-ref", "HEAD"], ["git", "symbolic-ref", "--short", "HEAD"])
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "time", "!", "{", "}", "(", ")", "coproc"}
@@ -200,7 +201,7 @@ class Reader:
                 pass
             elif c in "<>" and t.startswith("(", self.i + 1):
                 j, _ = self.nested(t, self.i + 2, True)
-                self.add(UNKNOWN)
+                self.add(UNKNOWN + LISTED)
                 self.i = j + 1
             elif c in "<>" or t.startswith(("&>", "&>>"), self.i):
                 if self.word and self.word.isdigit():

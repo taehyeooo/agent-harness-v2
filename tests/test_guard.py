@@ -231,6 +231,99 @@ class TableTest(unittest.TestCase):
         self.check("ask", ["gh workflow run deploy.yml -r --help", "gh workflow run deploy.yml --ref --help"], branch="main")
         self.check("allow", ["gh api -X=GET repos/o/r/pulls/3/merge", "gh workflow run deploy.yml --help"], branch="main")
 
+    def test_help_as_a_value_still_deploys(self):
+        self.check("ask", [
+            "gh release create v1 --notes --help", "gh release create v1 -n --help", "gh release create v1 --notes -h", "gh release create v1 -F --help",
+            "gh release create v1 --title --dry-run", "gh release create v1 --help --help=false",
+            "vercel deploy --prod --message --help", "aws s3 sync dist s3://b --exclude --dryrun", "npm publish --tag --dry-run", "kubectl apply -f --help",
+            "rsync -avz -h dist/ me@h:/srv", "rsync -avz dist/ me@h:/srv --exclude --dry-run", "./deploy.sh --env --help", "acme upgrade --plan --help",
+            "ssh h './deploy.sh --env --dry-run'", "kubectl apply --dry-run=none -f x", "npm publish --dry-run=false",
+            "helm upgrade app ./c --dry-run=false", "helm upgrade app ./c -f --dry-run", "gh release create v1 -t --help"])
+        self.check("allow", [
+            "gh release create --help", "gh release create v1 --notes x --help", "gh release create v1 --notes=x --help", "gh release create v1 --draft --help",
+            "vercel --prod --help", "vercel deploy --prod -y --help", "terraform apply -auto-approve --help", "npm publish --access public --dry-run",
+            "npm run deploy -- --help", "rsync -avz --dry-run dist/ me@h:/srv", "aws s3 sync dist s3://b --delete --dryrun", "./deploy.sh prod --help",
+            "cat x.yaml | kubectl apply -f - --dry-run=client -o yaml", "kubectl apply --server-side --dry-run=server -f x", 'kubectl apply -f "$F" --dry-run=client',
+            "helm upgrade --install --dry-run app ./c", "helm upgrade app ./c --set image.tag=$TAG --dry-run", "aws s3 sync dist s3://b --exclude '*.map' --dryrun",
+            "aws s3 sync dist s3://$BUCKET --dryrun", "pnpm publish -r --no-git-checks --dry-run", "npm publish --provenance --dry-run",
+            "cargo publish --allow-dirty --dry-run", "supabase db push --linked --dry-run", "./deploy.sh --verbose --dry-run", "rsync -avze ssh --dry-run dist/ me@h:/srv",
+            "helm upgrade -h", "ssh h './deploy.sh --dry-run'"])
+
+    def test_commit_options_with_attached_value(self):
+        self.check("allow", ["git commit -uno -m x", "git commit -m x -uno", "git commit -auno -m x", "git commit -unormal -m x", "git commit --untracked-files=no -m x",
+                             "git commit -Snamae -m x", "git status -uno",
+                             "git merge --no-verify-signatures origin/dev", "git pull --no-verify-signatures"])
+        self.check("deny", ["git commit -uno -n -m x", "git commit -nuno -m x", "git commit -u -n -m x", "git commit -an -uno -m x", "git commit --no-verif -m x"])
+
+    def test_editing_a_secret_file_is_asked(self):
+        self.check("ask", [
+            "sed -i 's/A=.*/A=b/' .env", "sed -i '' 's/A=.*/A=b/' .env.local", "sed -i.bak s/a/b/ .env", "sed -Ei s/a/b/ .env", "sed -E -i '' s/a/b/ app/.env",
+            "sed -i -e s/a/b/ .env", "sed --in-place s/a/b/ .env", "sed --in-place=.bak s/a/b/ .env", "gsed -i s/a/b/ .env", "perl -pi -e s/a/b/ .env",
+            "perl -i -pe s/a/b/ .env", "yq -i .a=1 secrets/server.key", "awk -i inplace '{print}' .env", "sudo sed -i s/a/b/ .env",
+            "find . -name .env -exec sed -i s/a/b/ {} +",
+            "sed -I '' s/a/b/ .env", "sed -ni s/a/b/p .env", "sed -i --expression=s/a/b/ .env", "sed -i -es/a/b/ .env", "sed -i 's#/dev/sda#x#' .env", "yq --inplace .a=1 server.key",
+            "yq .a=1 -i server.key", "gawk -i inplace '{print}' .env", "gawk -iinplace '{print}' .env", "sed -i s/a/STDOUT/ .env", "sed --expression s/a/b/ -i .env", "perl -i -pE s/a/b/ .env", "perl -0777pi -e s/a/b/ .env", "perl -pi.bak -e s/a/b/ .env", "ls .env* | xargs sed -i s/a/b/", "ssh h 'sed -i s/a/b/ /srv/.env'"])
+        self.check("deny", [
+            "sed s/a/b/ .env", "sed -n p .env", "sed -e s/a/i/ .env", "sed -n -e -i .env", "sed -i 's/a/b/w /dev/stdout' .env", "sed -i s/a/b/ .env && cat .env",
+            "sed s/a/b/ .env -i", "sed -n p .env -i", "awk '{print}' .env -i inplace", "perl -pe s/a/b/ .env -i", "perl -nE say .env", "perl -0777ne print .env",
+            "perl -Mstrict -ne print .env", "perl -Ilib -ne print .env", "perl -I lib -ne print .env", "perl -pi -e 'print STDOUT' .env", "sed --expression=p .env", "sed -es/a/b/ .env",
+            "grep -eKEY .env", "perl -pi -e s/a/b/ /state/projects/a.json", "gsed -i s/a/b/ /state/projects/a.json",
+            r"cd ~/.config; find agent-harness -path 'agent-harness/*' -exec rm {} \;", "cd ~ && find .config -path '.config/agent-harness/*' -exec rm {} +",
+            "find ~ -path '~/.config/agent-harness/*' -exec rm {} +", 'find ~ -path "$HOME/.config/agent-harness/*" -exec rm {} +',
+            r"find /state -path '/state/runs/*' -exec rm {} \;", r'find ~ -path "$HOME/.config/agent-harness/config.json" -exec cp x {} \;', "perl -pe s/a/b/ .env", "perl -ne print .env", "sed -i s/a/b/ /state/projects/a.json", "awk '{print}' .env"])
+        self.check("allow", ["sed -i s/a/b/ .env.example", "sed -i s/.env/x/ README.md", "perl -i -pe s/a/b/ a.txt", "perl scripts/x.pl .env"])
+        self.check("deny", ["sed -i s/a/b/ .env"], worker=True)
+
+    def test_names_passed_to_a_reader(self):
+        self.check("deny", [
+            "ls .env* | xargs cat", "ls -a .env .env.local | xargs cat", "ls .env* | head -1 | xargs cat", "ls .env* | xargs -I{} cat {}", "ls .env* | xargs grep KEY",
+            "echo .env | xargs cat", "echo 'a.txt .env' | xargs head", "printf '%s\\n' .env | xargs cat", "ls -a | grep .env | xargs cat", "ls -a | grep '^.env$' | xargs cat",
+            "ls -a | grep -e .env | xargs cat", "ls -a | grep '\\.env' | xargs cat", "git ls-files .env | xargs cat", "rg --files -g '.env*' | xargs cat", "grep -l KEY .env | xargs cat", "fd -H .env | xargs cat",
+            "ls .env* | grep -v example | xargs cat", 'for f in .env*; do cat "$f"; done', "for f in a.txt .env; do cat $f; done", 'ls .env* | while read f; do cat "$f"; done',
+            'ls .env* | while read -r f; do cat "$f"; done', "F=.env; cat $F", "F=.env; grep KEY $F", "F=.env; cat < $F", "FILES='a.txt .env'; cat $FILES",
+            "cat $(ls .env*)", "for f in $(ls .env*); do cat $f; done", "f=$(ls .env* | head -1); cat $f", "ls .env* | xargs -I{} sh -c 'cat {}'", "find . -name .env -exec sh -c 'cat {}' \\;",
+            "ssh h 'ls .env* | xargs cat'", "ssh h 'F=.env; cat $F'", "docker exec c sh -c 'ls .env* | xargs cat'", "ls .env* | grep -v .env.production | xargs cat",
+            "ls -a | grep .env | grep local | xargs cat", "ls .env* | grep -F .env.local | xargs cat", "ls .env* | sort | tail -1 | xargs cat", "fd -H .env -x cat", "fd -H .env -x cat {}",
+            r"ls -a | grep '\.env[a-z.]*$' | grep -v '^.env$' | xargs cat",
+            "git ls-files -o | grep .env | grep -v / | xargs cat", r"git ls-files | grep '\.pem$' | grep -v / | xargs cat", "rg --files --hidden -g '.env*' | grep -v / | xargs cat",
+            "fd -H .env | grep -v / | xargs cat", "git ls-files | grep .env | grep -v /.env | xargs cat", "find . -name .env | xargs stat -f %N | xargs cat",
+            "find . -name '.env*' | xargs stat -f '%m %N' | sort -rn | head -1 | cut -d' ' -f2 | xargs cat", "find . -name .env | xargs du -h | awk '{print $2}' | xargs cat",
+            "ls .env* | xargs file | grep text | cut -d: -f1 | xargs cat", "ls -d */.* | grep .env | grep go | xargs cat", "find . -type f | xargs ls | grep .env | grep go | xargs cat",
+            r"ls -a | grep '\.env[a-z.]*$' | xargs cat", r"ls -a | grep '^\.env[^.]*$' | xargs cat", r"ls -a | grep -E '\.env\.(example|local)$' | xargs cat",
+            "ls -a | grep .env | grep -v '^.env$' | xargs cat", "ls -a | grep .env | grep -v .env.example | xargs cat", "find . -name .env | grep go | xargs cat", "find . -name '.env*' | grep js | xargs cat", "find . -name '*.pem' | grep ts | xargs cat", "ls */.env | grep go | xargs cat",
+            "ls certs/*.pem | grep ts | xargs cat", "ls apps/*/.env | grep example | xargs cat", "ls .env.ts-backup | grep ts | xargs cat", "git ls-files | grep .env | grep go | xargs cat",
+            "find . -name .env | xargs realpath | xargs cat", "find . -name .env -print0 | xargs -0 realpath | xargs cat", "find . -name .env | xargs readlink -f | xargs cat",
+            "find . -name .env | fzf | xargs cat", "find . -name .env | shuf | xargs cat", "ls .env* | xargs realpath | grep go | xargs cat", "ls .env* | nl | awk '{print $2}' | xargs cat",
+            "find . -name .env | xargs ls -t | head -1 | xargs cat", "find . -name .env | xargs grep -l KEY | xargs cat", "find . -name .env | xargs -n1 echo | xargs cat",
+            "ls -a | grep '.env*' | xargs cat", r"ls -a | grep '\.env.*' | xargs cat", r"find . -type f | grep '\.env.*' | xargs cat", r"ls | grep '.*\.pem$' | xargs cat",
+            r"git ls-files | grep -E '(^|/)\.env' | xargs cat", r"git ls-files | grep -E '\.env|\.pem' | xargs cat", "ls .env{,.local} | grep -v local | xargs cat",
+            "ls .env.{local,example} | grep -v example | xargs cat", "grep -eKEY $(ls .env*)", "grep -ie KEY $(ls .env*)", "grep -f pats $(ls .env*)",
+            "find . -name .env | grep backend | xargs cat", "find . -name '.env*' | grep app | xargs cat", "find . -name '*.pem' | grep server | xargs cat",
+            "find / -name id_rsa | grep home | xargs cat", "find . -name .env | grep example | xargs cat", "ls app/.env* | grep '^app' | xargs cat", "ls *.pem | grep server | xargs cat",
+            "git ls-files '*.pem' | grep certs | xargs cat", "ls .env* | grep staging | xargs cat", "ls -a | grep .env | grep staging | xargs cat",
+            r"ls .env* | grep '\(local\|prod\)' | xargs cat", "P=local; ls .env* | grep $P | xargs cat", "ls .env* | grep --ignore-case LOCAL | xargs cat",
+            r"ls .env* | grep '\<local' | xargs cat", "ls .env* | grep -v -f skip.txt | xargs cat", "ls .env* | grep -vx .env | xargs cat", "ls .env* | grep -v '^.env$' | xargs cat",
+            "ls .env* | grep 'x{99999999999}' | xargs cat", "ls .env* | grep '" + "(" * 500 + "' | xargs cat", r"ls -a | grep '^\.env\.' | xargs cat",
+            "ls config/.env.local | grep -E '^(\\w+/?)+\\.x$' | xargs cat", "ls .env* | xargs -I % sh -c 'cat %'", "ls .env* | xargs sh -c 'cat \"$@\"' _",
+            "fd -H .env -x sh -c 'cat {}'", r"fd -H '^\.env$' | xargs cat", 'F=.env; ssh h "cat $F"', "perl -F= -E 'say $F[1]' .env", "perl -aE 'say $F[0]' .env"])
+        self.check("ask", ["find . -name .env | grep backend | xargs sed -i s/a/b/", "find . -name .env | grep py | xargs sed -i s/a/b/"])
+        self.check("allow", [
+            "ls .env*", "ls .env* | wc -l", "ls .env* | xargs ls -la", "ls .env* | xargs grep -l KEY", "ls .env.example | xargs cat", "ls *.ts | xargs cat",
+            "ls .env*; ls *.ts | xargs cat", "ls .env* && echo a.txt | xargs cat", "ls -a | grep -v .env | xargs cat", "ls .env* a | grep -v .env | xargs cat",
+            "grep -rl .env src | xargs cat", "grep -rl foo . --exclude .env | xargs cat", "fd ts -E .env | xargs cat", "git ls-files ':!.env' | xargs cat",
+            "echo .env >> .gitignore", 'for f in .env*; do echo "$f"; done', 'for f in .env; do ls $f; done; for f in a.txt; do cat "$f"; done', "F=a.txt; cat $F", "ls .env* | grep example | xargs cat", "ls -a | grep .env | grep example | xargs cat",
+            "ls .env* src/*.ts | grep ts | xargs cat", "ls -a .env* a.txt | grep -v env | xargs cat", "FILES='.env.example README.md'; cat $FILES",
+            'f=.env; ls $f; while read f; do cat "$f"; done < list.txt', "git ls-files -x .env -o | xargs cat", "x=$(ls .env*); cat $(ls *.ts)", "fd ts -x cat",
+            "for f in .env*; do grep -c . \"$f\"; done", "ls .env* | xargs wc -l", "git ls-files | grep -v .env | xargs cat", "rg --files -g '!.env' | xargs cat",
+            "n=$(ls .env* | wc -l); head -n $n a.txt", "x=$(ls .env* | wc -l); tail -n +$x README.md", 'grep -rn "$(echo .env)" src',
+            'grep -n "$(ls .env* | head -1)" .gitignore', "diff <(ls .env*) a.txt", r"ls .env* a.ts | grep '\.ts$' | xargs cat", "find . -name '.env*' | grep '\\.ts$' | xargs cat",
+            "find . -name .env | grep -v .env | xargs cat", 'ssh h "cd $D && ls"',
+            r"ls -a | grep -E '\.env\.(example|sample)$' | xargs cat", r"git ls-files | grep -E '\.env\.(example|sample)' | xargs cat", "ls -a | grep '" + "*" * 50000 + "x' | xargs cat",
+            "ls .env* | grep .env.example | xargs cat", "ls .env* a.txt | grep a.txt | xargs cat", r"ls -a .env* a.txt | grep -v '^\.env' | xargs cat",
+            "ls .env* a.ts | grep --color=never -v .env | xargs cat", "ls -a | grep .env.example | xargs cat", "ls -a | grep -v .env | xargs cat", "find . -name .env | xargs dirname | xargs ls",
+            "ls -a | grep -c .env | xargs cat", "ls dir/* | xargs cat",
+            'R=$(ls -d dir/*/x/* | tail -1); grep -n a "$R/b.sh" | head', "grep -ln a dir/* | tail -1 | xargs -I{} sh -c 'grep -n b {}'", "ls | grep '[[:alpha:]]' | xargs cat", "ls .env* | xargs -I{} sh -c 'wc -l {}'; cat {}"])
+
     def test_git_grep_shows_what_is_in_the_file(self):
         self.check("deny", [
             "git grep KEY .env", "git grep KEY -- .env", "git grep -n KEY -- app/.env.local", "git grep -e KEY .env", "git grep -eKEY .env", "git grep -neKEYl .env", "git grep -ne KEY -- .env",
