@@ -66,6 +66,20 @@ class VerifyAgentTest(VerifyCase):
             self.verify()
         self.assertIsNone(tasks.last_run(self.task(), "verify"))
 
+    def test_refused_agent_does_not_stop_the_old_verifier(self):
+        self.verify()
+        with self.assertRaises(Refused):
+            self.verify(replace=True, agent="codex")
+        self.assertEqual(self.runner.status(self.worker(role="verify")["handle"]), "working")
+
+    def test_old_run_of_a_refused_agent_gets_no_more_work(self):
+        self.round(findings=[FINDING])
+        with tasks.edit(self.store, "sample", "T1", "예전 기록") as task:
+            tasks.last_run(task, "implement")["agent"] = "codex"
+        with self.assertRaises(Refused):
+            tasks.deliver(self.store, "sample", "T1", self.runner)
+        self.assertIsNotNone(self.task()["request"])
+
 
 FINDING = {"severity": "high", "area": "correctness", "location": "a.ts:1", "summary": "중복", "scenario": "두 번 누름"}
 

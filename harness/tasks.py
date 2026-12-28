@@ -415,6 +415,7 @@ def deliver(store, slug, tid, runner):
         raise Refused("보낼 것이 없습니다.")
     run = last_run(task, "implement")
     check_machine(run)
+    check_agent(run["agent"])
     k = key(slug, tid, run)
     w = config.workers().get(k)
     if not w or not w["handle"] or not Path(w["path"]).is_dir():
