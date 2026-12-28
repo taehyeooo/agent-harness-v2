@@ -268,6 +268,7 @@ class TableTest(unittest.TestCase):
             "sed s/a/b/ .env -i", "sed -n p .env -i", "awk '{print}' .env -i inplace", "perl -pe s/a/b/ .env -i", "perl -nE say .env", "perl -0777ne print .env",
             "perl -Mstrict -ne print .env", "perl -Ilib -ne print .env", "perl -I lib -ne print .env", "perl -pi -e 'print STDOUT' .env", "sed --expression=p .env", "sed -es/a/b/ .env",
             "grep -eKEY .env", "perl -pi -e s/a/b/ /state/projects/a.json", "gsed -i s/a/b/ /state/projects/a.json",
+            r"cd ~/.config; find agent-harness -path 'agent-harness/*' -exec rm {} \;", "cd ~ && find .config -path '.config/agent-harness/*' -exec rm {} +",
             "find ~ -path '~/.config/agent-harness/*' -exec rm {} +", 'find ~ -path "$HOME/.config/agent-harness/*" -exec rm {} +',
             r"find /state -path '/state/runs/*' -exec rm {} \;", r'find ~ -path "$HOME/.config/agent-harness/config.json" -exec cp x {} \;', "perl -pe s/a/b/ .env", "perl -ne print .env", "sed -i s/a/b/ /state/projects/a.json", "awk '{print}' .env"])
         self.check("allow", ["sed -i s/a/b/ .env.example", "sed -i s/.env/x/ README.md", "perl -i -pe s/a/b/ a.txt", "perl scripts/x.pl .env"])
@@ -283,6 +284,12 @@ class TableTest(unittest.TestCase):
             "cat $(ls .env*)", "for f in $(ls .env*); do cat $f; done", "f=$(ls .env* | head -1); cat $f", "ls .env* | xargs -I{} sh -c 'cat {}'", "find . -name .env -exec sh -c 'cat {}' \\;",
             "ssh h 'ls .env* | xargs cat'", "ssh h 'F=.env; cat $F'", "docker exec c sh -c 'ls .env* | xargs cat'", "ls .env* | grep -v .env.production | xargs cat",
             "ls -a | grep .env | grep local | xargs cat", "ls .env* | grep -F .env.local | xargs cat", "ls .env* | sort | tail -1 | xargs cat", "fd -H .env -x cat", "fd -H .env -x cat {}",
+            r"ls -a | grep '\.env[a-z.]*$' | grep -v '^.env$' | xargs cat",
+            "git ls-files -o | grep .env | grep -v / | xargs cat", r"git ls-files | grep '\.pem$' | grep -v / | xargs cat", "rg --files --hidden -g '.env*' | grep -v / | xargs cat",
+            "fd -H .env | grep -v / | xargs cat", "git ls-files | grep .env | grep -v /.env | xargs cat", "find . -name .env | xargs stat -f %N | xargs cat",
+            "find . -name '.env*' | xargs stat -f '%m %N' | sort -rn | head -1 | cut -d' ' -f2 | xargs cat", "find . -name .env | xargs du -h | awk '{print $2}' | xargs cat",
+            "ls .env* | xargs file | grep text | cut -d: -f1 | xargs cat", "ls -d */.* | grep .env | grep go | xargs cat", "find . -type f | xargs ls | grep .env | grep go | xargs cat",
+            r"ls -a | grep '\.env[a-z.]*$' | xargs cat", r"ls -a | grep '^\.env[^.]*$' | xargs cat", r"ls -a | grep -E '\.env\.(example|local)$' | xargs cat",
             "ls -a | grep .env | grep -v '^.env$' | xargs cat", "ls -a | grep .env | grep -v .env.example | xargs cat", "find . -name .env | grep go | xargs cat", "find . -name '.env*' | grep js | xargs cat", "find . -name '*.pem' | grep ts | xargs cat", "ls */.env | grep go | xargs cat",
             "ls certs/*.pem | grep ts | xargs cat", "ls apps/*/.env | grep example | xargs cat", "ls .env.ts-backup | grep ts | xargs cat", "git ls-files | grep .env | grep go | xargs cat",
             "find . -name .env | xargs realpath | xargs cat", "find . -name .env -print0 | xargs -0 realpath | xargs cat", "find . -name .env | xargs readlink -f | xargs cat",
@@ -311,6 +318,7 @@ class TableTest(unittest.TestCase):
             "n=$(ls .env* | wc -l); head -n $n a.txt", "x=$(ls .env* | wc -l); tail -n +$x README.md", 'grep -rn "$(echo .env)" src',
             'grep -n "$(ls .env* | head -1)" .gitignore', "diff <(ls .env*) a.txt", r"ls .env* a.ts | grep '\.ts$' | xargs cat", "find . -name '.env*' | grep '\\.ts$' | xargs cat",
             "find . -name .env | grep -v .env | xargs cat", 'ssh h "cd $D && ls"',
+            r"ls -a | grep -E '\.env\.(example|sample)$' | xargs cat", r"git ls-files | grep -E '\.env\.(example|sample)' | xargs cat", "ls -a | grep '" + "*" * 50000 + "x' | xargs cat",
             "ls .env* | grep .env.example | xargs cat", "ls .env* a.txt | grep a.txt | xargs cat", r"ls -a .env* a.txt | grep -v '^\.env' | xargs cat",
             "ls .env* a.ts | grep --color=never -v .env | xargs cat", "ls -a | grep .env.example | xargs cat", "ls -a | grep -v .env | xargs cat", "find . -name .env | xargs dirname | xargs ls",
             "ls -a | grep -c .env | xargs cat", "ls dir/* | xargs cat",

@@ -50,7 +50,7 @@ DEPLOY_VALUES = {f"--{n}" for n in (  # 배포 명령에서 다음 단어를 값
 DEPLOY_SHORTS = {"gh": {"-n", "-t", "-F", "-R"}, "kubectl": {"-f", "-l", "-k", "-o", "-c"}, "helm": {"-f", "-o"}, "firebase": {"-m"}, "eas": {"-p", "-e", "-m"},
                  "terraform": {"-var", "-var-file", "-target"}, "netlify": {"-d", "-m", "-s", "-a"}}
 SED = {"sed", "gsed"}
-NO_NAMES = {"wc", "md5", "md5sum", "cksum", "shasum", "sha1sum", "sha256sum", "dirname", "du", "stat", "file"}  # 받은 이름을 그대로 넘기지 않는다
+NO_NAMES = {"wc", "md5", "md5sum", "cksum", "shasum", "sha1sum", "sha256sum", "dirname"}  # 받은 이름을 그대로 넘기지 않는다
 SAFE_WORDS = {"example", "sample", "template", "dist", "defaults", "pub"}
 EXTENSIONS = {"ts", "tsx", "js", "jsx", "mjs", "py", "md", "txt", "java", "kt", "go", "rs", "swift", "sh", "css", "html", "sql", "json", "yml", "yaml", "toml"}
 NAMES_ONLY = {"-q": "quiet", "-c": "count", "-l": "files-with-matches", "-L": "files-without-match", "--name-only": "files-with-matches"}
@@ -223,8 +223,12 @@ def anywhere(path):
 
 def shapes(pattern):
     """정규식이 찾는 이름의 모양. '(^|/)\\.env.*'에서 .env를 꺼낸다."""
-    pieces = re.split(r"\\?[|()]", pattern.replace(QUOTED, "$"))
-    return [re.sub(r"^(\.[*+])+|(\.?[*+?])+$", "", q.strip("^$/")).replace("\\", "") for q in pieces]
+    def pick(m):  # (example|local)에서는 비밀값일 수 있는 local을 본다
+        words = re.findall(r"\w+", m[0])
+        return next((w for w in words if w not in SAFE_WORDS), words[0])
+    pattern = re.sub(r"\\?\(\w+(\\?\|\w+)*\\?\)", pick, pattern[:1000].replace(QUOTED, "$"))
+    pieces = re.split(r"\\?[|()]", pattern)
+    return [re.sub(r"^(\.[*+])+|((\.|\[[^\]]*\])?[*+?])+$", "", q.strip("^$/")).replace("\\", "") for q in pieces]
 
 
 def picks(patterns, args, names):
@@ -238,7 +242,8 @@ def picks(patterns, args, names):
     if not re.fullmatch(r"[\w./-]+", text):
         return names
     if any(re.fullmatch(r"-[a-zA-Z]*v[a-zA-Z]*|--invert-match", o) for o in options):
-        return [n for n in names if re.search(r"[\[{]", n) or text not in n or start and not n.startswith(text) or end and not n.endswith(text)]
+        real = {n: n.removeprefix("*/") for n in names}  # */는 폴더를 몰라 붙인 것이라 실제 출력에는 없을 수 있다
+        return [n for n in names if re.search(r"[\[{]", n) or text not in real[n] or start and not n.startswith(text) or end and not n.endswith(text)]
     word = text.rsplit(".", 1)[-1]
     if word not in EXTENSIONS | SAFE_WORDS:
         return names
@@ -440,12 +445,12 @@ class Scan:
         found, group = [], []
         for i, a in enumerate(args):
             if a in ("-name", "-iname", "-path") and args[i + 1:] and args[i - 1:i] not in (["!"], ["-not"]):
-                group.append(args[i + 1])
+                group.append(args[i + 1] if a == "-path" else anywhere(args[i + 1]))
             elif a == "-prune":
                 group = []
             elif a in ("-o", "-or"):
                 found, group = found + group, []
-        found = list(map(anywhere, found + group))
+        found += group
         for i, a in enumerate(args):
             if a in ("-exec", "-execdir", "-ok"):
                 inner = []
@@ -538,12 +543,12 @@ class Scan:
                     return picks(patterns, args, before)
                 # 어떤 이름에서 고르는지 모르면 패턴으로 짐작한다. ls가 낸 이름에는 폴더가 없다
                 rows = [q if self.lister == "ls" else anywhere(q) for p in patterns for q in shapes(p)]
-                rows = [r + "*" if secret_file(r) and re.search(r"(^|/)\.env$", r) and not patterns[0].endswith(("$", QUOTED)) else r for r in rows]  # .env.local도 고른다
+                rows = [r + "*" if secret_file(r) and re.search(r"(^|/)\.env$", r) and not re.search(r"env[$" + QUOTED + "]$", patterns[0]) else r for r in rows]  # .env.local도 고른다
             else:
                 return []
         elif cmd.after and name not in NO_NAMES:
             return list(map(anywhere, before)) if name in ("realpath", "readlink") else before
-        self.lister = name
+        self.lister = "" if cmd.piped or any(re.search(r"[*?\[]", a) for a in args) else name
         return [r for r in map(self.value, rows) if secret_file(r)] + (before if cmd.piped and name not in NO_NAMES else [])
 
     def takes_names(self, name, args):
