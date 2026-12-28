@@ -57,6 +57,46 @@ class DecisionTest(TaskCase):
         self.ok("task", "resume", "sample", "T1")
         self.assertEqual(len(self.runner._load(self.worker()["handle"])["sent"]), 1)
 
+    def send_during(self, action):
+        """답을 보내는 동안 action이 일어난다."""
+        self.runner.set_status(self.worker()["handle"], "finished")
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        real = self.runner.send
+
+        def send(*args):
+            self.runner.send = real
+            handle = real(*args)
+            action()
+            return handle
+        self.runner.send = send
+        decisions.answer(self.store, "sample", "D1", "1", "resume", self.runner)
+
+    def working(self):
+        return [f.stem for f in self.runner._dir().glob("*.json") if self.runner.status(f.stem) == "working"]
+
+    def test_replace_during_send_leaves_one_worker(self):
+        self.send_during(lambda: self.start(replace=True))
+        self.assertEqual(self.working(), [self.worker()["handle"]])
+        self.assertEqual(self.task()["runs"][-1]["state"], "running")
+        tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        self.assertEqual(self.working(), [])
+
+    def test_cancel_stops_worker_after_unclear_send(self):
+        def fail():
+            raise HarnessError("응답 없음")
+        self.send_during(fail)
+        self.assertEqual(len(self.working()), 1)
+        tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        self.assertEqual(self.working(), [])
+
+    def test_new_worker_takes_over_the_answer(self):
+        def fail():
+            raise HarnessError("응답 없음")
+        self.send_during(fail)
+        self.assertTrue(self.task()["request"])
+        self.start(replace=True)
+        self.assertIsNone(self.task()["request"])
+
     def test_new_worker_reads_past_answers(self):
         self.ask()
         self.answer("resume")

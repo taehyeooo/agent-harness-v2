@@ -55,6 +55,19 @@ def is_test(path):
     return matches(path, rules()["tests"], exact=True)
 
 
+def runs_by_name(path):
+    """이름 때문에 테스트로 실행되는 파일. tests/ 안의 도우미 파일은 아니다."""
+    return matches(path, [p for p in rules()["tests"] if not p.endswith("/")], exact=True)
+
+
+def lost_test(file):
+    """이름을 바꿔 더는 실행되지 않는 테스트."""
+    old, new = file.get("previous_filename"), file["filename"]
+    if not old or not is_test(old):
+        return False
+    return not is_test(new) or (runs_by_name(old) and not runs_by_name(new) and not matches(new, ["__tests__/"]))
+
+
 def kind_of(path, sensitive):
     gate, agent, secret, settings, code, light = rules()["kinds"]
     if matches(path, gate["match"]):
@@ -88,8 +101,7 @@ def score(files, sensitive=()):
         limit, points = r["extras"][key]
         if value > limit:
             reasons.append([points, text.format(value)])
-    lost = [f["previous_filename"] for f in files if f.get("previous_filename") and is_test(f["previous_filename"])
-            and not is_test(f["filename"])]
+    lost = [f["previous_filename"] for f in files if lost_test(f)]
     if lost and deleted <= r["extras"]["deleted_test_lines"][0]:
         reasons.append([r["extras"]["deleted_test_lines"][1], f"테스트가 아닌 이름으로 바꿈: {lost[0]}"])
     total = min(100, sum(p for p, _ in reasons))

@@ -42,13 +42,16 @@ def project(store, slug):
     with ThreadPoolExecutor(8) as pool:
         fresh = list(pool.map(lambda t: verify.freshness(p, t), rows))
     done, tests, left, ask = [], [], [], []
-    for t, (stale, note) in zip(rows, fresh):
+    for t, (stale, note, over) in zip(rows, fresh):
         name, v = f"{t['id']} {line(t['title'])}", t["verdict"]
         good = v and stale is False and t["status"] != "merged_unverified"
         if good or v and t["status"] not in ("passed", *tasks.CLOSED):
             review = store.read(f"projects/{slug}/{v['review']['file']}")
-            tests += [(t["id"], c["id"], c["result"], c["evidence"]) for c in review["checks"]]
-        if t["status"] in ("done", "merged_unverified") or t["status"] == "passed" and stale is not True:
+            name_in_table = t["id"] + (" 지난 커밋" if stale else " 커밋 확인 못 함" if stale is None else "")
+            tests += [(name_in_table, c["id"], c["result"], c["evidence"]) for c in review["checks"]]
+        if over:
+            left.append(f"- {name}: {note}")
+        elif t["status"] in ("done", "merged_unverified") or t["status"] == "passed" and stale is not True:
             text = f"- {name}: " + ("검증 통과, 전달 기다림" if t["status"] == "passed" and not t["pr"] else STATUS[t["status"]])
             text += (f" {MARKS[v['grade']]}" if good else "") + (f", PR #{t['pr']}" if t["pr"] else "") + (f". {note}" if note else "")
             if good:
@@ -62,10 +65,10 @@ def project(store, slug):
             left.append(f"- {name}: 판정 뒤 커밋이 바뀌어 다시 검증해야 함")
         else:
             left.append(f"- {name}: {STATUS[t['status']]}" + (f", {t['fix_rounds']}번 고침" if t["fix_rounds"] else "")
-                        + (f", 지난 검증 {MARKS[v['grade']]}" if v else ""))
+                        + (f", 지난 검증 {MARKS[v['grade']]}" if v else "") + (f". {note}" if note else ""))
         if t["status"] == "merged_unverified":
             ask.append(f"- {name} 사후 검증을 할지")
-        elif t["status"] == "passed" and stale is False:
+        elif t["status"] == "passed" and stale is False and not over:
             ask.append(f"- {t['id']} PR #{t['pr']} 병합" if t["pr"] else f"- {t['id']} 보고서 확인")
     ask = [f"- {d['id']} {line(d['problem'])}. 추천은 {line(d['options'][d['recommended'] - 1]['title'])}"
            for _, d in decisions.all_decisions(store, slug) if d["answer"] is None] + ask

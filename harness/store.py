@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
@@ -39,29 +40,34 @@ class Conflict(Refused):
 
 
 def run_tree(args, env, seconds):
-    """시간이 넘으면 자식 프로세스까지 끈다. 자식이 남으면 출력이 닫히지 않아 Windows에서 끝없이 기다린다."""
+    """시간이 넘으면 자식 프로세스까지 끈다. 출력은 파일로 받아, 남은 자식이 쥐고 있어도 기다리지 않는다."""
     group = {} if os.name == "nt" else {"start_new_session": True}
-    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         encoding="utf-8", errors="replace", env=env, **group)
-    with p:
-        try:
-            out, err = p.communicate(timeout=seconds)
-        except BaseException:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
-            else:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGKILL)
-            p.kill()
-            raise
-    return subprocess.CompletedProcess(args, p.returncode, out, err)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, **group) as p:
+            try:
+                p.wait(seconds)
+            except BaseException:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+                else:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS는 막 끝난 프로세스에 PermissionError를 낸다
+                        os.killpg(p.pid, signal.SIGKILL)
+                p.kill()
+                raise
+        texts = []
+        for f in (out, err):
+            f.seek(0)
+            texts.append(f.read().decode("utf-8", "replace").replace("\r\n", "\n"))
+    return subprocess.CompletedProcess(args, p.returncode, *texts)
 
 
 def run_git(root, *args, check=True):
     """사람의 입력, 기기의 git 훅, 서명 창을 기다리지 않는다."""
     env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION}
     env["GIT_TERMINAL_PROMPT"] = "0"
-    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    if args[0] in ("fetch", "push") and not {"GIT_SSH_COMMAND", "GIT_SSH"} & set(env):
+        if run_git(root, "config", "core.sshCommand", check=False).returncode:  # 사용자가 정한 ssh가 있으면 그대로 쓴다
+            env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
     try:
         r = run_tree(["git", "-C", str(root), "-c", "core.quotepath=off", "-c", "core.autocrlf=false",
                       "-c", "core.hooksPath=.git/agent-harness-no-hooks", "-c", "commit.gpgsign=false", *args],
@@ -266,12 +272,15 @@ class Store:
 
     def _recover(self):
         """꺼진 명령이 하던 일을 마무리한다. 잠금 안에서만 부른다."""
-        if (self.git_dir / "MERGE_HEAD").exists():
-            if not self.merging.exists():
-                raise HarnessError("상태 폴더에서 직접 시작한 git merge가 있습니다. 끝내거나 취소한 뒤 다시 실행하세요.")
-            # 합치기 전에 모두 커밋했으므로 되돌려도 잃는 것이 없다
+        if self.merging.exists():
+            # 합치기 전에 모두 커밋했으므로 되돌려도 잃는 것이 없다. MERGE_HEAD는 파일을 다 바꾼 뒤에 생겨 믿을 수 없다
             run_git(self.root, "reset", "-q", "--hard", "HEAD")
-        self.merging.unlink(missing_ok=True)
+            if target := self.merging.read_text(encoding="utf-8"):
+                for rel in self._changed("HEAD", target, "--diff-filter=A"):  # 받다 만 새 파일은 reset이 지우지 않는다
+                    (self.root / rel).unlink(missing_ok=True)
+            self.merging.unlink()
+        elif (self.git_dir / "MERGE_HEAD").exists():
+            raise HarnessError("상태 폴더에서 직접 시작한 git merge가 있습니다. 끝내거나 취소한 뒤 다시 실행하세요.")
         for tmp in (self.root / "projects").glob("**/.*.json.tmp"):
             tmp.unlink()
         if left := read_json(self.journal):
@@ -323,13 +332,17 @@ class Store:
             raise Conflict(sorted(both - set(resolve)))
         if self._edited():
             raise HarnessError("직접 고친 상태 파일이 있어 합치지 않았습니다. 상태 폴더에서 git status로 확인하세요.")
-        if run_git(self.root, "merge-base", "--is-ancestor", "HEAD", upstream, check=False).returncode == 0:
-            run_git(self.root, "merge", "-q", "--ff-only", upstream)
-            return True
-        self.merging.touch()
-        # 충돌 표시가 남을 수 있어도 아래에서 파일마다 고른 쪽으로 덮는다.
-        r = run_git(self.root, "merge", "-q", "--no-commit", "--no-ff", upstream, check=False)
+        # 되돌릴 때 새 파일을 지우므로, 사용자가 둔 파일과 겹치면 시작하지 않는다
+        if mine := [f for f in self._changed("HEAD", upstream, "--diff-filter=A") if (self.root / f).exists()]:
+            raise HarnessError("git에 없는 파일이 원격의 파일과 겹쳐 합치지 않았습니다. 다른 곳으로 옮기세요: " + ", ".join(sorted(mine)))
+        self.merging.write_text(run_git(self.root, "rev-parse", upstream).stdout.strip(), encoding="utf-8")
         try:
+            if run_git(self.root, "merge-base", "--is-ancestor", "HEAD", upstream, check=False).returncode == 0:
+                run_git(self.root, "merge", "-q", "--ff-only", upstream)
+                self.merging.unlink()
+                return True
+            # 충돌 표시가 남을 수 있어도 아래에서 파일마다 고른 쪽으로 덮는다.
+            r = run_git(self.root, "merge", "-q", "--no-commit", "--no-ff", upstream, check=False)
             for rel, side in resolve.items():
                 run_git(self.root, "checkout", "HEAD" if side == "local" else upstream, "--", rel)
             if r.returncode and run_git(self.root, "ls-files", "-u").stdout:
@@ -341,6 +354,6 @@ class Store:
         self.merging.unlink()
         return True
 
-    def _changed(self, old, new):
-        out = run_git(self.root, "diff", "--name-only", "--no-renames", "-z", old, new).stdout
+    def _changed(self, old, new, *options):
+        out = run_git(self.root, "diff", "--name-only", "--no-renames", "-z", *options, old, new).stdout
         return {f for f in out.split("\0") if f}
