@@ -17,7 +17,7 @@ from harness.store import HarnessError, Refused, read_json, run_git, write_text
 HELP = "검사가 고장 났다면 사용자가 터미널에서 harness guard uninstall <프로젝트>를 실행하면 꺼집니다."
 SETTINGS = ".claude/settings.local.json"
 TIMEOUT = 30
-MERGE = re.compile(r"(\s*(?:[\w.~:-]*(?:/[\w.~ -]+)*/)?harness(?:\.exe)?[ \t]+task[ \t]+merge[ \t]+([\w-][\w.-]*)[ \t]+(T\d+))(\s*(?:2>&1\s*)?)")
+MERGE = re.compile(r"(\s*(?:[\w.~:-]*(?:/[\w.~-]+)*/)?harness(?:\.exe)?[ \t]+task[ \t]+merge[ \t]+([\w-][\w.-]*)[ \t]+(T\d+))(\s*(?:2>&1\s*)?)")
 TICKET_SECONDS = 24 * 3600  # 확인 창에 늦게 답할 수 있다. 다른 조건은 병합할 때 다시 본다
 CUT = 400
 NAMES = r"[\w-]{0,40}(?:token|secret|passw(?:or)?d|pass|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|cookie|authorization)[\w-]{0,40}"
@@ -235,16 +235,16 @@ def give_ticket(command, verdict):
 
 
 def take_ticket(slug, tid, value):
-    """허가를 쓰고 판정을 돌려준다. 다른 호출의 것이거나 오래됐으면 빈 글이다."""
+    """허가를 쓰고 (검사의 판정, 만든 시각)을 돌려준다. 다른 호출의 것이거나 오래됐으면 판정이 빈 글이다."""
     file = ticket_file(slug, tid)
     try:
-        age, (verdict, digest) = time.time() - file.stat().st_mtime, file.read_text(encoding="utf-8").split()
+        made, (verdict, digest) = file.stat().st_mtime, file.read_text(encoding="utf-8").split()
         if not hmac.compare_digest(digest, hashlib.sha256((value or "").encode()).hexdigest()):
-            return ""
+            return "", 0
         file.unlink()  # 같은 허가를 둘이 쓰면 하나는 여기서 실패한다
     except (OSError, ValueError):
-        return ""
-    return verdict if age < TICKET_SECONDS else ""
+        return "", 0
+    return (verdict, made) if time.time() - made < TICKET_SECONDS else ("", 0)
 
 
 def _load(file):

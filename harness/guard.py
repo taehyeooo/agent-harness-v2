@@ -477,7 +477,8 @@ class Scan:
         if name not in TEXT and (BYPASS & {a.split("=")[0] for a in args} or "--permission-mode=bypassPermissions" in args
                                  or ("--permission-mode" in args and "bypassPermissions" in args)):
             yield "bypass"
-        if name not in TEXT | READERS | {"git", "gh", "harness"} and any(re.search(r"(^|\bguard\b.*\s)allow-merge\b", self.value(a)) for a in args) and "--help" not in args:
+        if (name not in TEXT | READERS | SEARCHERS | SHELLS | {"git", "gh", "harness", "for", "find", "perl"} and (name != "orca" or "terminal" in args)
+                and any(re.search(r"^allow-merge$|\bguard\W+allow-merge\b", self.value(a)) for a in args) and not {"--help", "-h"} & set(args)):
             yield "allow-merge"  # script나 orca terminal send처럼 다른 터미널로 넘기는 모양
         if name in WRITERS or name in SED and any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args) or edits_in_place(name, args):
             targets = [a for a in args if not a.startswith("-")]
