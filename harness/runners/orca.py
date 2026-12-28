@@ -98,7 +98,15 @@ class OrcaRunner(Runner):
             more = ("--cursor", r["nextCursor"])
 
     def remove(self, repo, path):
-        self.call("worktree", "rm", "--worktree", f"path:{path}")  # 브랜치는 남긴다
+        # 세션이 막 끝났으면 Orca가 아직 살아 있다고 볼 수 있다. 강제로 지우지 않고 조금 뒤 다시 한다.
+        for left in (2, 1, 0):
+            try:
+                self.call("worktree", "rm", "--worktree", f"path:{path}")  # 브랜치는 남긴다
+                return
+            except HarnessError:
+                if not left:
+                    raise
+                time.sleep(self.wait)
 
 
 def _new_dispatch(receipt):

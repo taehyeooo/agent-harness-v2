@@ -46,17 +46,17 @@ class TaskCase(TempCase):
     def start(self, tid="T1", **kw):
         return tasks.start(self.store, "sample", tid, self.runner, **kw)
 
-    def worker(self, tid="T1"):
-        run = self.task(tid)["runs"][-1]["id"]
+    def worker(self, tid="T1", role=None):
+        run = [r for r in self.task(tid)["runs"] if role in (None, r["role"])][-1]["id"]
         return config.workers()[f"sample/{tid}/{run}"]
 
     def pr(self, tid="T1", **changes):
         """워커가 커밋하고 PR을 올린 것처럼 만든다."""
-        path = self.worker(tid)["path"]
+        path = self.worker(tid, "implement")["path"]
         (Path(path) / f"{tid}.txt").write_text(os.urandom(4).hex(), encoding="utf-8")
         git(path, "add", ".")
         git(path, "commit", "-q", "-m", "work")
-        self.runner.set_status(self.worker(tid)["handle"], "finished")
+        self.runner.set_status(self.worker(tid, "implement")["handle"], "finished")
         info = {"number": 12, "state": "OPEN", "headRefName": self.task(tid)["branch"], "baseRefName": "main",
                 "headRefOid": git(path, "rev-parse", "HEAD"), "mergedAt": None}
         info.update(changes)

@@ -48,6 +48,10 @@ def default_agent():
     return _value("default_agent")
 
 
+def verify_agent():
+    return _value("verify_agent") or default_agent()
+
+
 def runner_name():
     return _value("runner")
 
