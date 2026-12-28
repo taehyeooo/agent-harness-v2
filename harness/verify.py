@@ -21,14 +21,17 @@ FINDING = {"severity": "high", "area": "correctness", "location": "파일:줄", 
 SAMPLE_TEXTS = ("", *EXAMPLE.values(), *(FINDING[k] for k in ("location", "summary", "scenario")))
 
 
-def instructions(task, run, settled, rules):
+def instructions(project, task, run, settled, rules):
     example = {"schema": SCHEMA, "task": task["id"], "run": run["id"], "head": run["head"],
                "intent": EXAMPLE["intent"], "architecture": EXAMPLE["architecture"],
                "checks": [{"id": i["id"], "result": EXAMPLE["result"], "evidence": EXAMPLE["evidence"]}
                           for i in task["measures"] + task["scenarios"]],
                "findings": []}
     target = f"커밋 `{run['head']}`" if run["head"] else "`.harness/report.md`에 있는 보고서"
-    return brief.fill("verify.md", title=task["title"], goal=task["goal"], target=target,
+    before = ("PR이 없는 보고서 작업이다. 이런 문제는 기준 브랜치의 지금 코드에서 확인한다." if task["kind"] == "report" else
+              f"PR은 #{task['pr']}이고 기준 브랜치는 `{project['base_branch']}`다. 구현 전 코드는 `git merge-base origin/{project['base_branch']} HEAD`의 커밋을 "
+              f"`git archive`로 임시 폴더에 풀어서 본다. 이 폴더에서 다른 커밋으로 옮기지 않는다. PR 본문에 적힌 `{OLD}`도 확인해서 맞으면 적는다.")
+    return brief.fill("verify.md", before=before, title=task["title"], goal=task["goal"], target=target,
                       constraints=brief.bullets(task["constraints"]),
                       paths=", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음",
                       measures=brief.measures(task), scenarios=brief.scenarios(task),
@@ -75,7 +78,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     extra = {}
     if task["report_file"]:
         extra["report.md"] = store.read(f"projects/{slug}/{task['report_file']}")["text"]
-    tasks.launch(store, slug, task, run, runner, instructions(task, run, decisions.settled(store, slug, tid), learn.approved(store, slug)), folder, extra)
+    tasks.launch(store, slug, task, run, runner, instructions(project, task, run, decisions.settled(store, slug, tid), learn.approved(store, slug)), folder, extra)
     return run["id"]
 
 

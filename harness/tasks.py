@@ -159,11 +159,11 @@ def check_merged(store, slug, task):
         for a in task["owned_paths"]:
             for b in t["owned_paths"]:
                 if overlaps(a, b):
-                    pr = f" PR #{t['pr']}" if t["pr"] else ""
-                    todo = (f"{t['id']}가 결정을 기다리고 있습니다. 답해서 끝내거나" if t["status"] == "blocked" else
-                            f"병합하고 harness task done {slug} {t['id']}로 마무리한 뒤 시작하세요. 병합하지 않을 거면")
-                    raise Refused(f"{t['id']}{pr}가 같은 파일을 고쳤고 아직 병합되지 않았습니다: {a}, {b}\n"
-                                  f"{todo} harness task cancel {slug} {t['id']}로 그만두세요.")
+                    pr, close = (f" PR #{t['pr']}", f"고 PR #{t['pr']}를 닫으세요") if t["pr"] else ("", "세요")
+                    how = (f"{t['id']}는 막혀 있습니다. harness status가 알려 주는 대로 풀어서 끝내세요. PR을 이미 병합했으면" if t["status"] == "blocked"
+                           else "병합하고") + f" harness task done {slug} {t['id']}로 마무리한 뒤 시작하세요."
+                    raise Refused(f"{t['id']}{pr}가 같은 파일을 맡았고 아직 끝나지 않았습니다: {a}, {b}\n"
+                                  f"{how}\n병합하지 않을 거면 harness task cancel {slug} {t['id']}로 그만두{close}.")
 
 
 def check_room(store, slug, task):
