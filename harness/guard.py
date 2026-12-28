@@ -34,7 +34,7 @@ HARNESS_READ_PAIRS = {("task", "brief"), ("verify", "show"), ("decision", "list"
 FD_VALUES = {"-E", "--exclude", "-t", "--type", "-e", "--extension", "-d", "--max-depth"}
 FILTERS = {"grep", "egrep", "fgrep", "rg", "ag"}
 RUNNERS = {"npx", "bunx", "pnpx"}
-RUN_VALUES = {"--with", "--with-requirements", "--python", "-p", "--project", "--directory", "--extra", "--group", "--env-file"}  # uv run의 옵션
+RUN_VALUES = {"--with", "--with-requirements", "--python", "-p", "--project", "--directory", "--extra", "--group", "--env-file", "--index-url", "--extra-index-url", "--index", "--default-index", "--find-links", "--package", "--cache-dir", "--config-file"}  # uv run의 옵션
 PACKAGES = {"eas-cli": "eas", "firebase-tools": "firebase", "netlify-cli": "netlify", "@railway/cli": "railway"}  # 패키지 이름이 도구 이름과 다르다
 RUNNER_PAIRS = {("pnpm", "dlx"), ("yarn", "dlx"), ("npm", "exec"), ("npm", "x"), ("pnpm", "exec"), ("yarn", "exec"), ("bun", "x")}
 GREP_VALUES = {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-j", "-M", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--glob",
@@ -334,9 +334,9 @@ def through_runner(words):
             rest = words[words.index(plain[0]):]
     elif name in ("uv", "poetry", "pipenv", "pdm", "rye") and words[1:2] == ["run"]:
         rest = words[2:]
-        while rest and rest[0].startswith("-"):
+        while rest and rest[0].startswith("-") and rest[0] != "-":
             rest = rest[2 if rest[0] in RUN_VALUES else 1:]
-        return rest or words
+        return ["python", *rest] if rest[:1] == ["-"] else rest or words
     while rest and rest[0].startswith("-"):
         rest = rest[2 if rest[0] in ("-p", "--package") else 1:]
     if not rest:
@@ -379,6 +379,13 @@ class Scan:
     def value(self, text):
         """같은 명령 안에서 정한 변수를 채운다. 모르는 변수는 모르는 값으로 바꾼다."""
         return re.sub(r"\$(?:\{(\w+)[^}]*\}|(\w+))", lambda m: self.vars.get(m[1] or m[2], UNKNOWN), text)
+
+    def splat(self, arg):
+        """변수를 채운 인수. PowerShell의 @params는 담아 둔 이름과 값을 옵션으로 푼다."""
+        held = self.vars.get(arg[1:], "") if arg.startswith("@") else ""
+        if not held.startswith("@{"):
+            return [self.value(arg)]
+        return [w for k, v in re.findall(r"""(\w+)\s*=\s*('[^']*'|"[^"]*"|[^\s;}]+)""", held) for w in (f"-{k}", self.value(v.strip("'\"")))]
 
     def path(self, text, base=None):
         text = self.value(re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", lambda m: self.ctx.home, text)).replace("\\", "/")
@@ -445,9 +452,10 @@ class Scan:
         used = " ".join(cmd.words)
         kept = [t for k, t in self.notes.items() if re.search(rf"\$\{{?{k}\b", used)]
         body = " ".join([cmd.stdin or "", fed, said, *kept])
-        if cmd.name in ("echo", "printf", "jq", "cat", "tee"):
-            self.said = " ".join([*map(self.value, cmd.words[1:]), body])
-            self.fed[cmd.level] = self.said
+        if cmd.name in ("echo", "printf", "jq", "cat", "tee", "ConvertTo-Json") or cmd.name.startswith("@{"):
+            self.said = " ".join([*map(self.value, cmd.words), body])[:200_000]
+            if cmd.level:  # 한 명령에 $( )가 여럿일 수 있다
+                self.fed[cmd.level] = f"{self.fed.get(cmd.level, '')} {self.said}"[:200_000]
         if not cmd.after:
             self.found.pop(cmd.level, None)
         for e in cmd.env if not cmd.words else [w for w in cmd.words[1:] if ASSIGN.match(w)] if cmd.name in ("export", "local", "readonly") else []:
@@ -473,7 +481,7 @@ class Scan:
         if cmd.piped and cmd.name in SHELLS and self.found.get(cmd.level):
             self.braces = cmd.level, self.found[cmd.level][0]
         name, args = words[0].rsplit("/", 1)[-1], words[1:]
-        filled = [self.value(a) for a in args]
+        filled = [w for a in args for w in self.splat(a)]
         request = web.call(name, filled, bool(cmd.after or cmd.stdin or cmd.reads)) or web.script(name, filled, body)
         aimed = self.aimed(name, args, cmd.env, request)  # cd로 옮기기 전에 본다
         handed = self.found.get(cmd.level + 1, []) if self.takes_names(name, args) else []  # cat $(ls .env*)

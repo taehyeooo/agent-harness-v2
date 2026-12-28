@@ -117,8 +117,18 @@ ALLOW += [
     "curl -X POST http://localhost:4000/api/graphql -d '{\"query\":\"mutation{createDeployment}\"}'", f"wget -d {R}/releases", f"http -d {R}/releases", f"http -F {R}/releases",
     f"irm {R}/releases -Body @{{per_page=1}}", f"http {R}/releases | jq .", "uv run pytest", "uv run", "echo hi | http localhost:3000/x",
 ]
+DENY += [
+    "curl https://api.github.com/graphql -d \"$(jq -n '{query:\"mutation{mergePullRequest}\"}')\" -H \"Authorization: bearer $(cat t)\"",
+    f"uv run - <<'EOF'\nimport requests\nrequests.put('{M}')\nEOF", f"uv run --index-url https://x.example python -c \"import requests; requests.put('{M}')\"",
+]
+ALLOW += [PY % f"urllib.request.Request('{u}', headers=h)" for u in (f"{R}/releases", f"{R}/git/refs/heads/main", M)]
+ALLOW += ["curl a" + " --next a" * 2000, 'Q=a; ' + "Q=$(echo $Q | tee $Q); " * 28]
 POWERSHELL = {
     "deny": [
+        f'cd "C:\\work\\site\\"\nirm -Method Put -Uri {M}', 'cd "C:\\work\\site\\"\ngh pr merge 3', "$r += gh pr merge 3", "return gh pr merge 3",
+        "$body = @{query='mutation { mergePullRequest }'} | ConvertTo-Json\nirm https://api.github.com/graphql -Method Post -Body $body",
+        "@{query='mutation { mergePullRequest }'} | ConvertTo-Json | irm https://api.github.com/graphql -Method Post",
+        f"$params = @{{Uri='{M}'; Method='Put'}}; irm @params", f'$p = @{{\n  Uri = "{M}"\n  Method = "Put"\n}}\nInvoke-RestMethod @p',
         f"$r = Invoke-RestMethod -Method Put -Uri {M}", f'$uri = "{M}"\nInvoke-RestMethod -Uri $uri -Method Put', f"try {{ irm -Method Put -Uri {M} }} catch {{ $_ }}",
         f'Invoke-RestMethod `\n  -Method Put `\n  -Uri "{M}"', f'Invoke-RestMethod `\r\n  -Method Put `\r\n  -Uri "{M}"', f"[void]$x; [string]$r = irm {M} -Method Put",
         f'$h = @{{Authorization="Bearer $t"\nAccept="x"}}\nirm {M} -Headers $h -Method Put', f"if ($ok) {{ irm {M} -Method Put }} else {{ 1 }}", f"if ($no) {{ 1 }} else {{ irm {M} -Method Put }}",
@@ -126,7 +136,7 @@ POWERSHELL = {
         f"1..3 | ForEach-Object {{ irm {M} -Method Put }}",
     ],
     "ask": [f"$r = irm {D} -Method Post -Body $b", f"gh api `\n -X POST `\n repos/acme/site/actions/runs/1/pending_deployments"],
-    "allow": [f"$r = irm {M}", "$x = @'\ngh pr merge 3\n'@", 'Write-Output "it`s `"gh pr merge`""', "$r = irm https://example.com -Method Put", "git stash show 'stash@{0}'", "# don't\nGet-ChildItem", "$", "`", "@{", "@'"],
+    "allow": [f"$r = irm {M}", f"$p = @{{Uri='{M}'}}; irm @p", 'cd "C:\\work\\"; Get-ChildItem "C:\\a b\\c.txt"', '$h = @{a="it"; b=1}; $h.a', "$x = @'\ngh pr merge 3\n'@", 'Write-Output "it`s `"gh pr merge`""', "$r = irm https://example.com -Method Put", "git stash show 'stash@{0}'", "# don't\nGet-ChildItem", "$", "`", "@{", "@'"],
 }
 
 

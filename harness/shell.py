@@ -256,14 +256,16 @@ def from_powershell(text):
             body = t[2:-2].strip("\r\n")
             return "'" + body.replace("'", "'\\''") + "'" if t[1] == "'" else '"' + escapes(body.replace('"', '`"')) + '"'
         if m["set"]:  # 글을 담으면 변수로 기억하고, 명령의 결과를 담으면 그 명령만 남긴다
-            return f"\n{m['var']}=" if re.match(r"@?['\"]", text[m.end():m.end() + 2]) else "\n"
+            return f"\n{m['var']}=" if re.match(r"@?['\"]", text[m.end():m.end() + 2]) or text.startswith("@{", m.end()) else "\n"
+        if m["hash"] and re.search(r"\$(?:\w+:)?\w+[ \t]*=[ \t]*$", text[max(0, m.start() - 80):m.start()]):  # 변수에 담은 묶음은 글로 기억한다
+            return "'" + t.replace("'", "'\\''") + "'"
         if m["hash"]:
             return escapes(re.sub(r"[;\r\n]+", " ", t))
-        return "\n" if m["block"] else escapes(t)
+        return "\n" if m["block"] else escapes(t.replace("\\", "\\\\") if t[0] == '"' else t)  # 역슬래시는 보통 글자다
 
-    return re.sub(r"""(?P<here>@'\r?\n.*?\n'@|@"\r?\n.*?\n"@)|'[^']*'|"(?:`.|[^"`])*"|(?<!\S)\#[^\n]*|(?P<hash>@\{(?:[^{}]|@\{[^{}]*\})*\})|\$\{\w+\}"""
-                  r"""|(?P<set>(?:^|(?<=[\n;{(]))[ \t]*(?:\[[\w.\[\]]+\][ \t]*)?\$(?:\w+:)?(?P<var>\w+)[ \t]*=(?!=)[ \t]*)"""
-                  r"""|(?P<block>\b(?:try|finally|else|do)\s*\{|\bcatch\b[^{\n]*\{|[{}])|`(?:\r?\n|.)""", swap, text, flags=re.S | re.I)
+    return re.sub(r"""(?P<here>@'\r?\n.*?\n'@|@"\r?\n.*?\n"@)|'[^']*'|"(?:`.|[^"`])*"|(?<!\S)\#[^\n]*|(?P<hash>@\{(?:'[^']*'|"[^"]*"|[^{}'"]|@?\{[^{}]*\})*\})|\$\{\w+\}"""
+                  r"""|(?P<set>(?:^|(?<=[\n;{(]))[ \t]*(?:\[[\w.\[\]]+\][ \t]*)?\$(?:\w+:)?(?P<var>\w+)[ \t]*\+?=(?!=)[ \t]*)"""
+                  r"""|(?P<block>\b(?:try|finally|else|do)\s*\{|\bcatch\b[^{\n]{0,200}\{|\breturn\b|[{}])|`(?:\r?\n|.)""", swap, text, flags=re.S | re.I)
 
 
 def unwrap(cmd):

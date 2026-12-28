@@ -83,8 +83,8 @@ def call(name, args, stdin=False):
         body = False
     else:
         if name in CURL and "--next" in args:  # 요청마다 메서드가 따로다
-            at = args.index("--next")
-            return call(name, args[:at]) + call(name, args[at + 1:])
+            ends = [i for i, a in enumerate(args) if a == "--next"]
+            return [r for a, b in zip([0, *(i + 1 for i in ends)], [*ends, len(args)]) for r in call(name, args[a:b])]
         kind = "curl" if name in CURL else "wget" if name in WGET else "http"
         plain, found = options(args, LETTERS[kind], LONGS[kind])
         method = next((v for o, v in reversed(found) if o in METHOD[kind]), None)
@@ -124,8 +124,8 @@ def github(url):
     return ""
 
 
-CALLS = re.compile(r"\b(import|from)\s+[\w., ]*\b(requests|httpx|aiohttp|urllib3?|http)\b|\bfetch\(|\baxios\b|\bhttps?\.request\(|Net::HTTP|\bLWP\b|\bcurl_\w+\(")
-WRITES = re.compile(r"""['"](put|post|patch|delete)['"]|(\.|->)(put|post|patch|delete)\(|HTTP::(Put|Post|Patch|Delete)|[(,]\s*(data|json)\s*=|\bRequest\(\s*[^,()]+,\s*(?!\w+\s*=)""", re.I)
+CALLS = re.compile(r"\b(import|from)\s+[\w., ]{0,200}\b(requests|httpx|aiohttp|urllib3?|http)\b|\bfetch\(|\baxios\b|\bhttps?\.request\(|Net::HTTP|\bLWP\b|\bcurl_\w+\(")
+WRITES = re.compile(r"""['"](put|post|patch|delete)['"]|(\.|->)(put|post|patch|delete)\(|HTTP::(Put|Post|Patch|Delete)|[(,]\s*(data|json)\s*=|\bRequest\(\s*[^,()]+,(?!\s*\w+\s*=)""", re.I)
 
 
 def script(name, args, given):
