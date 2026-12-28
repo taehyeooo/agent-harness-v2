@@ -51,9 +51,9 @@ def refusal(task):
     return ""
 
 
-def merge(store, slug, tid):
+def merge(store, slug, tid, ticket=None):
     """병합하고 판정을 돌려준다. 조건에 하나라도 맞지 않으면 병합하지 않는다."""
-    how = mode(slug)
+    how, given = mode(slug), guard_hook.take_ticket(slug, tid, ticket)
     if not how:
         raise Refused(f"매니저의 병합이 꺼져 있습니다. 병합은 사용자가 합니다. 켜려면 사용자가 터미널에서 harness guard allow-merge {slug} --no-deploys. 병합하면 운영에 배포되는 레포면 --deploys")
     project, task = projects.get(store, slug), tasks.get(store, slug, tid)
@@ -62,7 +62,7 @@ def merge(store, slug, tid):
     if why := refusal(task):
         raise Refused(f"{why} 이 병합은 사용자가 합니다.")
     # 누가 부르는지는 실행 전 검사만 안다. 워커, 훅이 없는 세션, 검사가 알아보지 못한 모양에는 허가가 없다
-    if guard_hook.take_ticket(slug, tid) != ("ask" if how == ASK else "allow"):
+    if given != ("ask" if how == ASK else "allow"):
         raise Refused(f"실행 전 검사가 허가하지 않은 병합입니다. 훅이 켜진 매니저 세션에서, 다른 명령과 묶지 말고 harness task merge {slug} {tid}만 실행하세요.")
     info, v = github.pull_request(project["repo"], task["pr"]), task["verdict"]
     if info["state"] != "OPEN":
