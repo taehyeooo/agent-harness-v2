@@ -109,6 +109,11 @@ def score(files, sensitive=()):
     return {"score": total, "grade": grade, "reasons": reasons}
 
 
+def paths(files):
+    """바뀐 파일 이름. 옮긴 파일은 예전 이름도 넣는다."""
+    return sorted({n for f in files for n in names(f)})
+
+
 def outside(files, owned):
     """맡은 경로 밖에서 바뀐 파일."""
     return sorted({n for f in files for n in names(f) if not any(inside(n, o) for o in owned)})

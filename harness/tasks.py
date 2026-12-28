@@ -117,17 +117,82 @@ def build(data, project):
     }
 
 
+def next_id(store, slug):
+    return f"T{max([int(t['id'][1:]) for _, t in all_tasks(store, slug)], default=0) + 1}"
+
+
 def add(store, slug, data):
     with store.transaction(f"task: {slug} 작업 등록") as tx:
         project = projects.require(tx.read(projects.rel(slug)), slug)
         task = build(data, project)
-        task["id"] = f"T{max([int(t['id'][1:]) for _, t in all_tasks(store, slug)], default=0) + 1}"
+        task["id"] = next_id(store, slug)
         task["branch"] = task["branch"] or f"work/{slug}-{task['id'].lower()}"
         if any(t["branch"] == task["branch"] for _, t in all_tasks(store, slug)):
             raise HarnessError(f"다른 작업이 쓰는 브랜치입니다: {task['branch']}")
         log(task, "등록")
         tx.write(rel(slug, task["id"]), task)
     return task["id"]
+
+
+ADOPT_FIELDS = {"title", "goal", "constraints", "measures", "references", "scenarios", "no_scenario_reason"}
+
+
+def adopt(store, slug, info, paths, data=None):
+    """직접 연 세션이 올린 PR을 검증할 작업으로 등록한다. 이미 등록한 PR이면 새 커밋을 다시 검증하게 한다."""
+    pr, head = info["number"], info["headRefOid"]
+    if info["state"] != "OPEN":
+        raise Refused(f"열린 PR이 아닙니다: {info['state']}")
+    if info.get("isCrossRepository"):
+        raise Refused("다른 레포에서 온 PR입니다. 모르는 코드를 이 기기에서 실행하게 되므로 검증하지 않습니다.")
+    if data is not None and (not isinstance(data, dict) or set(data) - ADOPT_FIELDS):
+        raise HarnessError(f"PR 검증 파일에는 {', '.join(sorted(ADOPT_FIELDS))}만 적습니다.")
+    with store.transaction(f"task: {slug} PR #{pr} 검증 등록") as tx:
+        project = projects.require(tx.read(projects.rel(slug)), slug)
+        if info["baseRefName"] != project["base_branch"]:
+            raise Refused(f"{info['baseRefName']} 위에 쌓은 PR입니다. 앞 PR이 병합된 뒤 기준을 {project['base_branch']}로 바꾸고 검증하세요.")
+        task = next((t for _, t in all_tasks(store, slug) if t["branch"] == info["headRefName"] and t["status"] not in CLOSED), None)
+        if task:
+            check_again(slug, task, pr, head, data)
+            if task["status"] != "verifying":
+                move(store, slug, task, "verifying", "고친 커밋을 다시 검증")
+                task.update(head=head, verdict=None, request=None, owned_paths=paths)
+        else:
+            task = build({**adopted_defaults(project, info, data or {}), **(data or {}), "owned_paths": ["."]}, project)
+            task.update(id=next_id(store, slug), adopted=True, branch=info["headRefName"], pr=pr, head=head, owned_paths=paths)
+            check_room(store, slug, task)
+            task["status"] = "verifying"
+            log(task, f"직접 연 세션의 PR #{pr} 등록")
+        tx.write(rel(slug, task["id"]), task)
+    return task["id"]
+
+
+def adopted_defaults(project, info, data):
+    """재는 방법을 따로 주지 않으면 프로젝트의 테스트와, 검증 워커가 고르는 문제 상황으로 잰다."""
+    out = {"title": " ".join(info["title"].split()), "goal": f"PR #{info['number']}의 제목과 본문이 약속한 것이 실제로 된다."}
+    if "measures" not in data:
+        if not project["test_command"]:
+            raise HarnessError(f"테스트 명령이 없어 잴 수 없습니다. harness project set {project['slug']} --test-command <명령>으로 적거나 --file에 measures를 적으세요.")
+        out["measures"] = [{"command": project["test_command"], "target": "모두 통과"}]
+    if "scenarios" not in data and "no_scenario_reason" not in data:
+        out["scenarios"] = [{"kind": "문제", "do": "이 PR이 바꾼 동작이 가장 잘못되기 쉬운 상황을 하나 이상 골라 직접 만든다. 고른 상황과 이유를 evidence에 적는다",
+                             "expect": "잘못된 결과가 나오지 않는다"}]
+    return out
+
+
+def check_again(slug, task, pr, head, data):
+    tid = task["id"]
+    if not task.get("adopted"):
+        raise Refused(f"하네스가 맡긴 {tid}의 브랜치입니다. harness status {slug}가 알려 주는 대로 하세요.")
+    if task["pr"] != pr:
+        raise Refused(f"{tid}가 같은 브랜치의 PR #{task['pr']}로 등록돼 있습니다. harness task cancel {slug} {tid}로 그만둔 뒤 다시 하세요.")
+    if data is not None:
+        raise Refused(f"이미 {tid}로 등록했습니다. 재는 방법을 바꾸려면 harness task cancel {slug} {tid}로 그만둔 뒤 다시 하세요.")
+    if task["status"] == "blocked":
+        raise Refused(f"{tid}는 결정을 기다립니다. harness status {slug}가 알려 주는 대로 하세요.")
+    if task["status"] == "passed" and task["head"] == head:
+        raise Refused(f"{tid}는 이 커밋으로 이미 검증을 통과했습니다.")
+    if head in rejected(task):
+        raise Refused(f"검증에서 떨어진 커밋 그대로입니다. 고친 커밋을 올려야 합니다. 지적은 harness task retry {slug} {tid}로 봅니다.")
 
 
 # 상태 전이
@@ -173,7 +238,7 @@ def check_room(store, slug, task):
     for s, t in active:
         for a in task["owned_paths"]:
             for b in t["owned_paths"]:
-                if s == slug and overlaps(a, b):
+                if s == slug and not task.get("adopted") and overlaps(a, b):  # 이미 올린 PR은 파일을 고치러 가지 않는다
                     raise Refused(f"{t['id']}가 같은 파일을 맡고 있습니다: {a}, {b}")
 
 
@@ -417,6 +482,8 @@ def start(store, slug, tid, runner, replace=False, gone=False):
     task = get(store, slug, tid)
     agent = check_agent(task["agent"] or config.default_agent())  # 예전 워커를 멈추기 전에 확인한다
     old = last_run(task, "implement")
+    if task.get("adopted"):
+        raise Refused(f"직접 연 세션의 PR입니다. 그 세션이 고친 뒤 harness verify pr {slug} {task['pr']}")
     if replace:
         if task["status"] != "running" or not old:
             raise Refused("하고 있는 작업만 새 워커로 바꿀 수 있습니다.")
@@ -458,16 +525,24 @@ def request_text(store, slug, task):
 
 def fix_text(store, slug, task):
     from harness import verify  # verify가 이 모듈을 쓴다
+    if task.get("adopted"):
+        return brief.fill("fix.md", title=task["title"], problems=verify.problems_text(store, slug, task), where="PR 본문에 적는다.",
+                          again=f"고친 뒤 아래를 모두 다시 확인한다.\n\n{brief.measures(task)}\n\n{brief.scenarios(task)}",
+                          end=f"같은 브랜치에 커밋을 더해 올린 뒤 `harness verify pr {slug} {task['pr']}`를 다시 실행한다. 새 PR을 만들지 않는다.")
     end = ("`.harness/report.md`를 고쳐 쓴다." if task["kind"] == "report" else
            "같은 브랜치에 커밋을 더해 올린다. 새 PR을 만들지 않는다.")
-    return brief.fill("fix.md", title=task["title"], problems=verify.problems_text(store, slug, task), end=end)
+    return brief.fill("fix.md", title=task["title"], problems=verify.problems_text(store, slug, task), end=end, where="적는 곳은 처음 지시문과 같다.",
+                      again="목표와 조건은 처음 지시문과 같다. 고친 뒤 처음 지시문의 재는 방법과 상황을 모두 다시 확인한다.")
 
 
 def deliver(store, slug, tid, runner):
-    """답이나 수정 요청을 같은 워커에 보낸다. 보낸 뒤에 기록하므로 중간에 꺼지면 한 번 더 보낼 뿐이다."""
+    """답이나 수정 요청을 같은 워커에 보낸다. 보낸 뒤에 기록하므로 중간에 꺼지면 한 번 더 보낼 뿐이다.
+    직접 연 세션에는 보낼 수 없으므로 글을 돌려준다."""
     task = get(store, slug, tid)
     if task["status"] != "running" or not task["request"]:
         raise Refused("보낼 것이 없습니다.")
+    if task.get("adopted"):
+        return request_text(store, slug, task)
     run = last_run(task, "implement")
     check_machine(run)
     check_agent(run["agent"])
@@ -509,6 +584,8 @@ def finish(store, slug, tid, runner, pr=None, gone=False):
     project, task = projects.get(store, slug), get(store, slug, tid)
     if task["status"] != "running":
         raise Refused(f"{tid}는 하고 있는 작업이 아닙니다: {task['status']}")
+    if task.get("adopted"):
+        raise Refused(f"직접 연 세션의 PR입니다. 고친 뒤에는 harness verify pr {slug} {task['pr']}")
     if task["request"]:
         raise Refused(f"아직 워커에 전달하지 않은 것이 있습니다. harness task {'retry' if task['request']['kind'] == 'fix' else 'resume'} {slug} {tid}")
     run = last_run(task, "implement")

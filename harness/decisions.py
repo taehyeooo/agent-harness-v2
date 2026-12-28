@@ -155,10 +155,10 @@ def answer(store, slug, did, text, effect, runner):
     if not d["task"] or effect == "cancel":
         return []
     try:
-        resume(store, slug, d["task"], runner)
+        text = resume(store, slug, d["task"], runner)
     except HarnessError as e:
         return [f"답은 기록했지만 아직 이어 갈 수 없습니다. 나중에 harness task resume {slug} {d['task']}\n{e}"]
-    return []
+    return [f"PR을 올린 세션에 아래 글을 전하세요.\n\n{text}"] if text else []
 
 
 def check_effect(task, effect):
@@ -177,12 +177,13 @@ def check_effect(task, effect):
 
 
 def resume(store, slug, tid, runner):
-    """막힌 작업을 풀고, 워커가 알아야 할 답이 있으면 보낸다. 풀었는데 못 보냈으면 다시 부르면 보낸다."""
+    """막힌 작업을 풀고, 워커가 알아야 할 답이 있으면 보낸다. 풀었는데 못 보냈으면 다시 부르면 보낸다.
+    직접 연 세션이 맡은 작업이면 전할 글을 돌려준다."""
     task = tasks.get(store, slug, tid)
     if task["status"] != "running" or not task["request"]:
         unblock(store, slug, tid)
     if tasks.get(store, slug, tid)["request"]:
-        tasks.deliver(store, slug, tid, runner)
+        return tasks.deliver(store, slug, tid, runner)
 
 
 def unblock(store, slug, tid):

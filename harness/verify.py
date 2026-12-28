@@ -31,9 +31,10 @@ def instructions(project, task, run, settled, rules):
     before = ("PR이 없는 보고서 작업이다. 이런 문제는 기준 브랜치의 지금 코드에서 확인한다." if task["kind"] == "report" else
               f"PR은 #{task['pr']}이고 기준 브랜치는 `{project['base_branch']}`다. 구현 전 코드는 `git merge-base origin/{project['base_branch']} HEAD`의 커밋을 "
               f"`git archive`로 임시 폴더에 풀어서 본다. 이 폴더에서 다른 커밋으로 옮기지 않는다. PR 본문에 적힌 `{OLD}`도 확인해서 맞으면 적는다.")
+    paths = "PR이 바꾼 파일 모두" if task.get("adopted") else ", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음"
     return brief.fill("verify.md", before=before, title=task["title"], goal=task["goal"], target=target,
                       constraints=brief.bullets(task["constraints"]),
-                      paths=", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음",
+                      paths=paths,
                       measures=brief.measures(task), scenarios=brief.scenarios(task),
                       context=brief.context(settled, False, rules), references=brief.bullets(task["references"]),
                       example=json.dumps(example, ensure_ascii=False, indent=2),
@@ -80,6 +81,16 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
         extra["report.md"] = store.read(f"projects/{slug}/{task['report_file']}")["text"]
     tasks.launch(store, slug, task, run, runner, instructions(project, task, run, decisions.settled(store, slug, tid), learn.approved(store, slug)), folder, extra)
     return run["id"]
+
+
+def pull_request(store, slug, number, runner, data=None):
+    """이미 올린 PR을 등록하고 바로 검증한다. 고친 뒤 다시 부르면 새 커밋을 검증한다. (작업, 실행)을 돌려준다."""
+    tasks.check_agent(config.verify_agent())  # 등록한 뒤에 시작하지 못하는 일을 줄인다
+    config.local_path(slug)
+    repo = projects.get(store, slug)["repo"]
+    files = github.pull_files(repo, number)
+    tid = tasks.adopt(store, slug, github.pull_request(repo, number), risk.paths(files), data)
+    return tid, start(store, slug, tid, runner)
 
 
 def _text(value):
@@ -149,12 +160,16 @@ def record(store, slug, tid, runner, gone=False):
         tasks.check_pr(project, task, info)
         if info["headRefOid"] != run["head"]:
             raise Refused("검증하는 동안 커밋이 바뀌었습니다. harness verify start --replace로 다시 시작하세요.")
-        found = risk.judge(project, task, files, info)
+        if task.get("adopted"):  # 맡긴 경로가 따로 없다. 바뀐 파일이 맡은 파일이다
+            task["owned_paths"] = risk.paths(files)
+        found, owned = risk.judge(project, task, files, info), task["owned_paths"]
     with store.transaction(f"task: {slug} {tid} 검증 기록") as tx:
         task = tasks._require(tx.read(tasks.rel(slug, tid)), tid)
         if task["status"] != "verifying" or tasks.last_run(task, "verify")["id"] != run["id"]:
             raise Refused("그사이 작업 상태가 바뀌었습니다. 다시 확인하세요.")
         tasks.find_run(task, run["id"])["state"] = "finished"
+        if task.get("adopted"):
+            task["owned_paths"] = owned
         file = f"reviews/{tid}-{run['id']}.json"
         tx.write(f"projects/{slug}/{file}", {k: review[k] for k in ("schema", "task", "run", "head", "intent",
                                                                     "architecture", "checks", "findings", "diagram") if k in review})

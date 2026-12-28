@@ -1,0 +1,174 @@
+import json
+from pathlib import Path
+from unittest import mock
+
+from harness import decisions, github, tasks, verify
+from harness.store import HarnessError, Refused
+from tests.helpers import git
+from tests.test_tasks import QUESTION, TaskCase
+from tests.test_verify import FINDING
+
+
+class VerifyPrTest(TaskCase):
+    """하네스로 맡기지 않고 사람이 연 세션에서 올린 PR."""
+
+    def setUp(self):
+        super().setUp()
+        self.ok("project", "set", "sample", "--test-command", "npm test")
+        self.files = [{"filename": "src/pay.ts", "additions": 3, "deletions": 1},
+                      {"filename": "src/new [a].ts", "previous_filename": "src/old.ts", "additions": 0, "deletions": 0}]
+        git(self.repo, "switch", "-q", "-c", "feat/pay")
+        self.push()
+
+    def push(self):
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "work")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+
+    def github(self, **changes):
+        info = {"number": 7, "state": "OPEN", "headRefName": "feat/pay", "baseRefName": "main", "headRefOid": self.head,
+                "mergedAt": None, "labels": [], "title": "결제  추가", "isCrossRepository": False, **changes}
+        return mock.patch.multiple(github, pull_request=mock.Mock(return_value=info), pull_files=mock.Mock(return_value=self.files))
+
+    def verify(self, data=None, **changes):
+        with self.github(**changes):
+            return verify.pull_request(self.store, "sample", changes.get("number", 7), self.runner, data)[0]
+
+    def record(self, findings=(), skip=()):
+        t = self.task()
+        run = tasks.last_run(t, "verify")
+        data = {"schema": 1, "task": "T1", "run": run["id"], "head": run["head"], "intent": "의도", "architecture": "구조", "findings": list(findings),
+                "checks": [{"id": i["id"], "result": "skip" if i["id"] in skip else "pass", "evidence": "확인함"} for i in t["measures"] + t["scenarios"]]}
+        w = self.worker()
+        Path(w["path"], ".harness/review.json").write_text(json.dumps(data), encoding="utf-8")
+        self.runner.set_status(w["handle"], "finished")
+        with self.github():
+            return verify.record(self.store, "sample", "T1", self.runner)
+
+    def test_pull_request_gets_a_review_and_a_risk_grade(self):
+        self.assertEqual(self.verify(), "T1")
+        t = self.task()
+        self.assertEqual((t["status"], t["title"], t["branch"], t["pr"], t["head"]), ("verifying", "결제 추가", "feat/pay", 7, self.head))
+        self.assertEqual((t["measures"][0]["command"], t["scenarios"][0]["kind"]), ("npm test", "문제"))
+        self.assertEqual(t["owned_paths"], ["src/new [a].ts", "src/old.ts", "src/pay.ts"])
+        text = Path(self.worker()["path"], ".harness/brief.md").read_text(encoding="utf-8")
+        for part in ("PR #7의 제목과 본문이 약속한 것", "맡은 경로: PR이 바꾼 파일 모두", "가장 잘못되기 쉬운 상황"):
+            self.assertIn(part, text)
+        self.files.append({"filename": "src/later.ts", "additions": 1, "deletions": 0})
+        self.record()
+        t = self.task()
+        self.assertEqual((t["status"], t["verdict"]["outside"]), ("passed", []))
+        self.assertIsNotNone(t["verdict"]["risk"])
+        self.assertIn("src/later.ts", t["owned_paths"])
+        with self.github(state="MERGED", mergedAt="2027-01-05T00:00:00Z"):
+            self.assertEqual(tasks.done(self.store, "sample", "T1", self.runner)[0], "done")
+
+    def test_fixed_commit_is_verified_again_with_the_same_command(self):
+        self.verify()
+        self.record([FINDING])
+        self.assertEqual((self.task()["status"], self.task()["fix_rounds"]), ("running", 1))
+        self.assertIn("harness verify pr sample 7", self.ok("status", "sample"))
+        text = self.ok("task", "retry", "sample", "T1")
+        for part in (FINDING["summary"], "npm test", "`harness verify pr sample 7`를 다시", "PR 본문에 적는다"):
+            self.assertIn(part, text)
+        self.assertNotIn("처음 지시문", text)
+        with self.assertRaisesRegex(Refused, "떨어진 커밋 그대로"):
+            self.verify()
+        self.push()
+        self.assertEqual(self.verify(), "T1")
+        self.assertEqual((self.task()["head"], self.task()["request"]), (self.head, None))
+        self.record()
+        self.assertEqual(self.task()["status"], "passed")
+        with self.assertRaisesRegex(Refused, "이미 검증을 통과"):
+            self.verify()
+        self.push()
+        self.verify()
+        self.assertEqual(self.task()["status"], "verifying")
+
+    def test_three_failed_fixes_ask_the_user(self):
+        for _ in range(tasks.MAX_FIXES + 1):
+            self.verify()
+            self.record([FINDING])
+            self.push()
+        self.assertEqual(self.task()["status"], "blocked")
+        with self.assertRaisesRegex(Refused, "결정을 기다립니다"):
+            self.verify()
+        notes = decisions.answer(self.store, "sample", "D1", "1", None, self.runner)
+        self.assertIn("PR을 올린 세션에", notes[0])
+        self.assertIn(FINDING["summary"], notes[0])
+        self.verify()
+        self.assertEqual(self.task()["status"], "verifying")
+
+    def test_skipped_check_asks_the_user(self):
+        self.verify()
+        self.record(skip=["S1"])
+        self.assertEqual(self.task()["status"], "blocked")
+        decisions.answer(self.store, "sample", "D1", "1", None, self.runner)
+        self.assertEqual(self.task()["status"], "verifying")
+        self.verify()
+
+    def test_own_criteria(self):
+        for bad in ({"owned_paths": ["src/"]}, {"branch": "x"}, {"measures": []}, []):
+            with self.subTest(bad), self.assertRaises(HarnessError):
+                self.verify(bad)
+        self.assertEqual(tasks.all_tasks(self.store), [])
+        self.verify({"goal": "결제가 한 번만 된다", "measures": [{"command": "npm run pay", "target": "통과"}], "no_scenario_reason": "문서만 바꿈"})
+        t = self.task()
+        self.assertEqual((t["goal"], t["measures"][0]["command"], t["scenarios"]), ("결제가 한 번만 된다", "npm run pay", []))
+
+    def test_project_without_a_test_command(self):
+        with self.store.transaction("테스트 명령 지우기") as tx:
+            path = tasks.projects.rel("sample")
+            tx.write(path, {**tx.read(path), "test_command": None})
+        with self.assertRaisesRegex(HarnessError, "--test-command"):
+            self.verify()
+        self.verify({"measures": [{"command": "직접 본다", "target": "된다"}]})
+
+    def test_pull_requests_that_are_not_taken(self):
+        for changes, why in (({"state": "MERGED"}, "열린 PR이 아닙니다"), ({"baseRefName": "feat/first"}, "위에 쌓은 PR"),
+                             ({"isCrossRepository": True}, "다른 레포에서 온 PR")):
+            with self.subTest(changes), self.assertRaisesRegex(Refused, why):
+                self.verify(**changes)
+        self.assertEqual(tasks.all_tasks(self.store), [])
+
+    def test_harness_task_is_not_registered_twice(self):
+        self.add(branch="feat/other")
+        with self.assertRaisesRegex(Refused, "하네스가 맡긴 T1"):
+            self.verify(headRefName="feat/other")
+        self.verify()
+        with self.assertRaisesRegex(Refused, "PR #7로 등록"):
+            self.verify(number=8)
+
+    def test_overlap_does_not_stop_a_review_but_new_work_waits(self):
+        self.add(owned_paths=["src/"])
+        self.start()
+        self.assertEqual(self.verify(), "T2")
+        tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        self.add(owned_paths=["src/pay.ts"])
+        with self.assertRaisesRegex(Refused, "T2가 같은 파일"):
+            self.start("T3")
+
+    def test_limit_still_counts(self):
+        for n in range(tasks.MAX_ACTIVE):
+            self.start(self.add(owned_paths=[f"p{n}/"]))
+        with self.assertRaisesRegex(Refused, "동시에 최대"):
+            self.verify()
+
+    def test_there_is_no_worker_to_replace_or_finish(self):
+        self.verify()
+        self.record([FINDING])
+        with self.assertRaisesRegex(Refused, "harness verify pr sample 7"):
+            self.start(replace=True)
+        with self.assertRaisesRegex(Refused, "harness verify pr sample 7"):
+            tasks.finish(self.store, "sample", "T1", self.runner, pr=7)
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        notes = decisions.answer(self.store, "sample", "D1", "1", None, self.runner)
+        self.assertIn("요청 키", notes[0])
+
+    def test_cancelled_pull_request_can_be_registered_again(self):
+        self.verify()
+        tasks.cancel(self.store, "sample", "T1", self.runner, "기준 바꿈")
+        self.assertEqual(self.verify(), "T2")
+
+    def test_command(self):
+        with self.github(), mock.patch("harness.cli.get_runner", return_value=self.runner):
+            self.assertIn("harness verify record sample T1", self.ok("verify", "pr", "sample", "7"))
