@@ -1,4 +1,5 @@
 """셸 명령을 실행될 조각으로 나눈다. 안전을 증명하지 않고, 무엇을 부르는지만 읽는다."""
+import itertools
 import re
 from dataclasses import dataclass, field
 
@@ -13,6 +14,7 @@ WRAPPERS = {"sudo": "ugCDhpRrTt", "command": "", "exec": "a", "nohup": "", "nice
             "xargs": "InPLsEd", "caffeinate": "tw", "builtin": ""}
 ASSIGN = re.compile(r"[A-Za-z_]\w*\+?=")
 DEPTH = 6
+SHELL_IDS = itertools.count(1)
 
 
 @dataclass
@@ -25,6 +27,7 @@ class Command:
     piped: bool = False  # xargs로 앞 명령의 결과를 받는다
     after: bool = False  # 파이프로 앞 명령에 이어졌다
     level: int = 0       # 치환 안쪽으로 들어간 깊이
+    subshell: tuple = ()  # 이 명령을 감싼 괄호와 치환. 안에서 옮긴 폴더는 밖으로 나오면 되돌아간다
 
     @property
     def name(self):
@@ -55,9 +58,10 @@ def close(text, i, end):
 class Reader:
     """inside면 $( 안쪽을 읽는 중이고, 짝이 맞는 )에서 멈춘다. heredoc과 따옴표를 아는 채로 짝을 찾는다."""
 
-    def __init__(self, text, depth, i=0, inside=False):
+    def __init__(self, text, depth, i=0, inside=False, subshell=()):
+        self.subshell = subshell
         self.text, self.depth, self.i, self.inside = text, depth, i, inside
-        self.parens = self.cases = 0
+        self.parens, self.cases = 0, []  # cases는 열린 case마다 시작할 때의 괄호 깊이
         self.out, self.cmd, self.word, self.bare, self.redirect = [], Command(level=depth), None, True, None
         self.heredocs = []
 
@@ -68,7 +72,7 @@ class Reader:
         """안쪽 명령을 읽어 더하고, 끝난 위치와 결과로 들어갈 글자를 돌려준다."""
         if self.depth >= DEPTH:
             return (close(text, i, ")") if inside else len(text)), UNKNOWN
-        r = Reader(text, self.depth + 1, i, inside)
+        r = Reader(text, self.depth + 1, i, inside, (*self.subshell, next(SHELL_IDS)))
         found = r.read()
         self.out += found
         return r.i, CURRENT if len(found) == 1 and found[0].words in ASKS_BRANCH else UNKNOWN
@@ -92,14 +96,18 @@ class Reader:
         self.end_word()
         self.redirect = None
         if self.cmd.words or self.cmd.writes or self.cmd.reads:
+            self.cmd.subshell = self.subshell
             self.out.append(self.cmd)
             first = next((w for w in self.cmd.words if w not in KEYWORDS), "")
-            self.cases += (first == "case" and "in" in self.cmd.words) - (first == "esac" and self.cases > 0)
+            if first == "case" and "in" in self.cmd.words:
+                self.cases.append(self.parens)
+            elif first == "esac" and self.cases:
+                self.cases.pop()
         self.cmd = Command(level=self.depth)
 
     def inside_text(self, text):
         """따옴표 없는 heredoc처럼 글자이지만 치환은 실행되는 부분."""
-        r = Reader(text, self.depth)
+        r = Reader(text, self.depth, subshell=self.subshell)
         r.out = self.out
         while r.i < len(text):
             if text[r.i] == "\\":
@@ -220,7 +228,12 @@ class Reader:
                 self.end_command()
                 if c == ")" and self.inside and not self.parens and not self.cases:
                     return self.out
-                self.parens += (c == "(") - (c == ")" and self.parens > 0)
+                if c == "(":
+                    self.subshell = (*self.subshell, next(SHELL_IDS))
+                    self.parens += 1
+                elif c == ")" and self.parens and self.cases[-1:] != [self.parens]:  # case x in a)의 괄호는 닫는 괄호가 아니다
+                    self.subshell = self.subshell[:-1]
+                    self.parens -= 1
                 pipe = re.match(r"\|\||\|&?", t[self.i:self.i + 2])
                 self.cmd.after = bool(pipe) and pipe[0] != "||"
                 self.i += len(pipe[0]) if pipe else 1
@@ -260,12 +273,12 @@ def unwrap(cmd):
             words = rest
         else:
             break
-    return Command(words, env, cmd.writes, cmd.reads, cmd.stdin, piped, cmd.after, cmd.level)
+    return Command(words, env, cmd.writes, cmd.reads, cmd.stdin, piped, cmd.after, cmd.level, cmd.subshell)
 
 
-def parse(text, depth=0):
+def parse(text, depth=0, subshell=()):
     """실행되는 순서대로 Command 목록을 돌려준다. bash -c와 eval 안쪽도 나눈다."""
-    return expand(Reader(text, depth).read(), depth) if depth <= DEPTH else []
+    return expand(Reader(text, depth, subshell=subshell).read(), depth) if depth <= DEPTH else []
 
 
 def expand(commands, depth=0):
@@ -275,7 +288,7 @@ def expand(commands, depth=0):
         if cmd.name in SHELLS:
             script = next((cmd.words[i + 1] for i, w in enumerate(cmd.words[:-1]) if re.fullmatch(r"-[a-z]*c", w)), cmd.stdin)
             if script:
-                out += parse(script.replace(QUOTED, "$"), depth + 1)
+                out += parse(script.replace(QUOTED, "$"), depth + 1, (*cmd.subshell, next(SHELL_IDS)))
         elif cmd.name == "eval":
-            out += parse(" ".join(cmd.words[1:]).replace(QUOTED, "$"), depth + 1)
+            out += parse(" ".join(cmd.words[1:]).replace(QUOTED, "$"), depth + 1, cmd.subshell)
     return out

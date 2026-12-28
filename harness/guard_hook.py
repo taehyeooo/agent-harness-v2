@@ -76,6 +76,26 @@ def is_branch(path, name):
         return False
 
 
+def all_projects(state):
+    """(등록된 모든 프로젝트, 읽지 못한 이름). 다른 레포를 향한 명령을 그 레포의 규칙으로 보는 데 쓴다.
+    하나가 깨졌다고 상관없는 세션까지 막지 않는다. doctor가 알린다."""
+    local, workers, out, broken = config.load()["local_paths"], config.workers(), [], []
+    for file in sorted(Path(state, "projects").glob("*/project.json")) if state else []:
+        slug = file.parent.name
+        try:
+            p = {**projects.DEFAULTS, **read_json(file)}
+            if not (isinstance(p["repo"], str) and isinstance(p["base_branch"], str) and all(
+                    isinstance(p[k], list) and all(isinstance(t, str) for t in p[k]) for k in ("deploy_commands", "paid_commands"))):
+                raise TypeError(slug)
+        except (HarnessError, OSError, TypeError, KeyError):
+            broken.append(slug)
+            continue
+        paths = [local.get(slug), *(w.get("path") for k, w in workers.items() if k.startswith(f"{slug}/"))]
+        folders = {f for d in paths if d for f in (Path(d).as_posix(), Path(d).resolve().as_posix())}
+        out.append(guard.Project(p["repo"], p["base_branch"], p["deploy_commands"], p["paid_commands"], sorted(folders)))
+    return out, broken
+
+
 def context(data):
     """(판정에 쓸 사정, 프로젝트 이름)"""
     cwd = data.get("cwd") or os.getcwd()
@@ -88,7 +108,7 @@ def context(data):
     return guard.Context(worker=worker, cwd=Path(cwd).as_posix(), home=Path.home().as_posix(), closed=closed, branch=branch,
                          root=git_root, is_branch=is_branch,
                          protected={"main", "master", project["base_branch"]}, deploy=project["deploy_commands"],
-                         paid=project["paid_commands"]), slug
+                         paid=project["paid_commands"], projects=all_projects(state)[0]), slug
 
 
 def record(row):
