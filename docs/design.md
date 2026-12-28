@@ -560,7 +560,7 @@ projects/<slug>/
 | 금지 | 하네스 설정과 상태 직접 수정 | `~/.config/agent-harness/`, 상태 폴더, 훅이 든 설정 파일에 쓰기 |
 | 금지 | 검사 끄기 | `harness guard uninstall`. 사용자가 터미널에서 직접 한다 |
 | 금지 | 워커의 하네스 상태 변경 | 워커 세션의 `task`, `verify`, `decision answer`, `learn answer`, `guard install` 명령 |
-| 질문 | 운영 배포 | 프로젝트의 `deploy_commands`와 잘 알려진 배포 명령. GitHub의 배포 승인, 배포와 릴리스 만들기 API도 본다. 워크플로 실행은 이름이나 입력에 배포를 뜻하는 단어가 있을 때 묻는다 |
+| 질문 | 운영 배포 | 프로젝트의 `deploy_commands`와 잘 알려진 배포 명령. GitHub의 배포 승인, 배포와 릴리스 만들기 API도 본다. 워크플로 실행은 이름이나 입력에 배포를 뜻하는 단어가 있을 때 묻는다. `curl`로 직접 불러도 같다 |
 | 질문 | 비밀값 파일 고치기 | `sed -i`, `perl -i`처럼 `.env`를 그 자리에서 고치는 명령. 내용을 화면에 내면 금지다 |
 | 질문 | 유료 서비스 | 프로젝트의 `paid_commands`와 잘 알려진 결제, 요금제 명령 |
 | 허용 | 나머지 전부 | 한 줄 기록 |
@@ -570,6 +570,7 @@ projects/<slug>/
 프로젝트 규칙은 세션이 시작된 폴더의 것에 더해, 명령이 향하는 프로젝트의 것도 쓴다. 매니저는 서비스 레포 밖의 폴더에서 일할 때가 많기 때문이다.
 
 - 옮겨 간 폴더나 `git -C`의 폴더가 등록된 프로젝트면 그 규칙을 쓴다.
+- GitHub API는 `gh api`가 아니어도 똑같이 판정한다. `curl`, `wget`, HTTPie, `xh`, PowerShell의 `Invoke-RestMethod`와 `Invoke-WebRequest`, 명령에 바로 적은 `python -c`와 `node -e` 스크립트를 본다. 파일에 든 스크립트와 `@파일`로 준 본문은 읽지 않는다.
 - `gh`는 `-R`, `GH_REPO`, `gh api repos/<owner>/<repo>`, GitHub 주소에 적힌 레포로 찾는다.
 - 레포를 적었는데 변수처럼 읽을 수 없는 값이면 등록된 모든 프로젝트의 규칙을 쓴다.
 - 다른 프로젝트의 `project.json`이 깨졌으면 그 프로젝트만 건너뛰고 `doctor`가 알린다. 상관없는 세션까지 막지 않는다. 시작한 폴더의 프로젝트가 깨졌으면 막는다.
