@@ -184,9 +184,36 @@ class VerifyPrTest(TaskCase):
         tasks.cancel(self.store, "sample", "T1", self.runner, "기준 바꿈")
         with self.assertRaisesRegex(Refused, "T1에서 이미 검증에 떨어진 커밋"):
             self.verify()
+        with self.assertRaisesRegex(Refused, "T1에서 이미"):
+            self.verify(number=8)  # 같은 커밋으로 새 PR을 올려도 같다
+        old = self.head
         self.push()
         self.assertEqual(self.verify(), "T2")
         self.assertEqual((self.task("T2")["fix_rounds"], len(self.task("T2")["rejected"])), (1, 1))
+        tasks.cancel(self.store, "sample", "T2", self.runner, "되돌림")
+        self.head = old
+        with self.assertRaisesRegex(Refused, "verify show sample T1"):  # 실제로 떨어진 작업을 알려 준다
+            self.verify()
+
+    def test_wrong_criteria_can_be_replaced_after_the_user_dismisses(self):
+        new = {"measures": [{"command": "npm run pay", "target": "통과"}]}
+        self.verify()
+        self.record([FINDING])
+        with self.assertRaisesRegex(Refused, "decision ask sample --task T1"):
+            self.verify(new)
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        decisions.answer(self.store, "sample", "D1", "기준이 틀렸다", "dismiss", self.runner)
+        with self.assertRaisesRegex(Refused, "task cancel sample T1"):
+            self.verify(new)
+        tasks.cancel(self.store, "sample", "T1", self.runner, "기준 바꿈")
+        self.assertEqual(self.verify(new), "T2")
+
+    def test_answer_after_cancel_has_no_next_step(self):
+        self.verify()
+        self.record(skip=["S1"])
+        tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        with mock.patch("harness.cli.get_runner", return_value=self.runner):
+            self.assertNotIn("다음:", self.ok("decision", "answer", "sample", "D1", "--answer", "1"))
 
     def test_dismissed_finding_is_verified_again_without_a_new_commit(self):
         self.verify()

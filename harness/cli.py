@@ -290,8 +290,9 @@ def cmd_decision_answer(a):
     print(f"답을 기록했습니다: {a.id}")
     store = config.open_store()
     if tid := decisions.get(store, a.slug, a.id)["task"]:
-        if (task := tasks.get(store, a.slug, tid)).get("adopted"):
-            print(f"다음: {next_step(store, a.slug, task)}")
+        task = tasks.get(store, a.slug, tid)
+        if task.get("adopted") and (step := next_step(store, a.slug, task)):
+            print(f"다음: {step}")
 
 
 def cmd_decision_list(a):

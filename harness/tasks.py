@@ -162,10 +162,12 @@ def adopt(store, slug, info, paths, data=None):
         else:
             task = build({**adopted_defaults(project, info, data or {}), **(data or {}), "owned_paths": ["."]}, project)
             task.update(id=next_id(store, slug), adopted=True, branch=info["headRefName"], pr=pr, head=head, owned_paths=paths)
-            if old := [t for t in rows if t["pr"] == pr]:  # 그만두고 다시 등록해도 떨어진 커밋과 고친 횟수는 남는다
-                task.update({k: old[-1][k] for k in ("fix_rounds", "extra_rounds")}, rejected=[r for t in old for r in rejected(t)])
+            # 그만두고 다시 등록해도 떨어진 커밋과 고친 횟수는 남는다. 마지막 작업만 봐야 그 뒤에 기각한 것이 되살아나지 않는다
+            if old := [t for t in rows if t["pr"] == pr or t["head"] == head or head in rejected(t)]:
+                task.update({k: old[-1][k] for k in ("fix_rounds", "extra_rounds")}, rejected=rejected(old[-1]))
                 if head in task["rejected"]:
-                    raise Refused(f"{old[-1]['id']}에서 이미 검증에 떨어진 커밋입니다. 고친 커밋을 올려야 합니다. 지적은 harness verify show {slug} {old[-1]['id']}로 봅니다.")
+                    first = next(t["id"] for t in rows if head in rejected(t))
+                    raise Refused(f"{first}에서 이미 검증에 떨어진 커밋입니다. 고친 커밋을 올려야 합니다. 지적은 harness verify show {slug} {first}로 봅니다.")
             check_room(store, slug, task)
             task["status"] = "verifying"
             log(task, f"직접 연 세션의 PR #{pr} 등록")
@@ -192,14 +194,15 @@ def check_again(slug, task, pr, head, data):
         raise Refused(f"하네스가 맡긴 {tid}의 브랜치입니다. harness status {slug}가 알려 주는 대로 하세요.")
     if task["pr"] != pr:
         raise Refused(f"{tid}가 같은 브랜치의 PR #{task['pr']}로 등록돼 있습니다. 그 PR을 병합했으면 harness task done {slug} {tid}, 아니면 harness task cancel {slug} {tid}로 끝낸 뒤 다시 하세요.")
+    if task["status"] != "blocked" and head in rejected(task):
+        raise Refused(f"검증에서 떨어진 커밋 그대로입니다. 고친 커밋을 올려야 합니다. 지적은 harness task retry {slug} {tid}로 봅니다.\n"
+                      f"지적이나 재는 방법이 틀렸으면 그만두지 말고 harness decision ask {slug} --task {tid}로 사용자에게 기각할지 먼저 물으세요.")
     if data is not None:
         raise Refused(f"이미 {tid}로 등록했습니다. 재는 방법을 바꾸려면 harness task cancel {slug} {tid}로 그만둔 뒤 다시 하세요.")
     if task["status"] == "blocked":
         raise Refused(f"{tid}는 결정을 기다립니다. harness status {slug}가 알려 주는 대로 하세요.")
     if task["status"] == "passed" and task["head"] == head:
         raise Refused(f"{tid}는 이 커밋으로 이미 검증을 통과했습니다.")
-    if head in rejected(task):
-        raise Refused(f"검증에서 떨어진 커밋 그대로입니다. 고친 커밋을 올려야 합니다. 지적은 harness task retry {slug} {tid}로 봅니다.")
 
 
 # 상태 전이
