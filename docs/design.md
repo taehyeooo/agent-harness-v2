@@ -571,7 +571,8 @@ projects/<slug>/
 프로젝트 규칙은 세션이 시작된 폴더의 것에 더해, 명령이 향하는 프로젝트의 것도 쓴다. 매니저는 서비스 레포 밖의 폴더에서 일할 때가 많기 때문이다.
 
 - 옮겨 간 폴더나 `git -C`의 폴더가 등록된 프로젝트면 그 규칙을 쓴다.
-- GitHub API는 `gh api`가 아니어도 똑같이 판정한다. `curl`, `wget`, HTTPie, `xh`, PowerShell의 `Invoke-RestMethod`와 `Invoke-WebRequest`, 명령에 바로 적은 `python -c`와 `node -e` 스크립트를 본다. 파일에 든 스크립트와 `@파일`로 준 본문은 읽지 않는다.
+- GitHub API는 `gh api`가 아니어도 똑같이 판정한다. `curl`, `wget`, HTTPie, `xh`, PowerShell의 `Invoke-RestMethod`와 `Invoke-WebRequest`, 명령에 바로 적거나 표준 입력으로 준 `python`, `node` 같은 스크립트를 본다. `uv run`과 `poetry run` 뒤도 본다. 파일에 든 스크립트와 `@파일`로 준 본문은 읽지 않는다. API 주소와 `import requests`가 든 스크립트를 글로 적어 파일을 만드는 명령은 부르는 것으로 잘못 볼 수 있다.
+- PowerShell은 변수에 받는 명령, `try`와 `if` 블록, 줄 끝 백틱을 풀어서도 읽는다. `powershell -Command` 안쪽에는 모든 규칙을 쓴다.
 - `gh`는 `-R`, `GH_REPO`, `gh api repos/<owner>/<repo>`, GitHub 주소에 적힌 레포로 찾는다.
 - 레포를 적었는데 변수처럼 읽을 수 없는 값이면 등록된 모든 프로젝트의 규칙을 쓴다.
 - 다른 프로젝트의 `project.json`이 깨졌으면 그 프로젝트만 건너뛰고 `doctor`가 알린다. 상관없는 세션까지 막지 않는다. 시작한 폴더의 프로젝트가 깨졌으면 막는다.

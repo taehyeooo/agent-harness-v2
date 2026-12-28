@@ -9,7 +9,7 @@ from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
 from harness import web
-from harness.shell import ASSIGN, CURRENT, LISTED, QUOTED, SHELLS, UNKNOWN, Command, expand, parse
+from harness.shell import ASSIGN, CURRENT, LISTED, QUOTED, SHELLS, UNKNOWN, Command, expand, from_powershell, parse
 
 SECRET_FILES = (".env", ".env.*", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "*.pem", "*.p12", "*.pfx", "*.key", "*.keystore",
                 ".netrc", ".git-credentials", "credentials.json", "service-account*.json")
@@ -34,6 +34,7 @@ HARNESS_READ_PAIRS = {("task", "brief"), ("verify", "show"), ("decision", "list"
 FD_VALUES = {"-E", "--exclude", "-t", "--type", "-e", "--extension", "-d", "--max-depth"}
 FILTERS = {"grep", "egrep", "fgrep", "rg", "ag"}
 RUNNERS = {"npx", "bunx", "pnpx"}
+RUN_VALUES = {"--with", "--with-requirements", "--python", "-p", "--project", "--directory", "--extra", "--group", "--env-file"}  # uv run의 옵션
 PACKAGES = {"eas-cli": "eas", "firebase-tools": "firebase", "netlify-cli": "netlify", "@railway/cli": "railway"}  # 패키지 이름이 도구 이름과 다르다
 RUNNER_PAIRS = {("pnpm", "dlx"), ("yarn", "dlx"), ("npm", "exec"), ("npm", "x"), ("pnpm", "exec"), ("yarn", "exec"), ("bun", "x")}
 GREP_VALUES = {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-j", "-M", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--glob",
@@ -331,6 +332,11 @@ def through_runner(words):
             rest = words[words.index(plain[0]) + 1:]
         elif plain[:1] and name != "npm" and plain[0] in TOOLS:
             rest = words[words.index(plain[0]):]
+    elif name in ("uv", "poetry", "pipenv", "pdm", "rye") and words[1:2] == ["run"]:
+        rest = words[2:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[2 if rest[0] in RUN_VALUES else 1:]
+        return rest or words
     while rest and rest[0].startswith("-"):
         rest = rest[2 if rest[0] in ("-p", "--package") else 1:]
     if not rest:
@@ -365,6 +371,7 @@ class Scan:
 
     def __init__(self, ctx):
         self.ctx, self.cwd, self.switched, self.vars = ctx, ctx.cwd, {}, {}
+        self.notes = {}  # Q=$(cat <<EOF ...)로 담은 글
         self.said = ""  # 바로 앞 명령이 파이프로 넘길 수 있는 글
         self.shells, self.fed = [], {}  # 들어온 괄호마다 (번호, 그 밖의 폴더), 치환 안에서 cat에 준 글
         self.found, self.loops, self.braces, self.lister = {}, set(), None, ""  # 파이프마다 find가 찾는 이름, for의 변수
@@ -410,7 +417,7 @@ class Scan:
                 elif m := re.match(r"(?:https?://github\.com/|git@github\.com:)([^/]+/[^/?#]+)", self.value(a)):
                     names.append(m[1])
         elif request:
-            names = ["/".join(p.split("/")[2:4]) for p in map(api_path, filter(None, map(web.github, request[0]))) if p]
+            names = ["/".join(p.split("/")[2:4]) for p in map(api_path, filter(None, (web.github(u) for u, _ in request))) if p]
         for text in map(self.value, names):
             text = re.sub(r"\.git$", "", text.rstrip("/")).casefold()
             unclear = re.search(rf"[{UNKNOWN}{QUOTED}{LISTED}{CURRENT}${{}}:*]", text.split("://")[-1].replace("github.com:", ""))
@@ -435,15 +442,19 @@ class Scan:
         self.shells += [(n, self.cwd) for n in cmd.subshell[len(self.shells):]]
         fed = self.fed.pop(cmd.level + 1, "")
         said, self.said = self.said if cmd.after else "", ""  # echo '...' | curl -d @-
-        if cmd.name == "cat" and cmd.stdin and len(cmd.words) == 1:
-            self.fed[cmd.level] = self.said = cmd.stdin
-        elif cmd.name in ("echo", "printf"):
-            self.said = " ".join(map(self.value, cmd.words[1:]))
-        body = f"{cmd.stdin or ''} {fed} {said}"
+        used = " ".join(cmd.words)
+        kept = [t for k, t in self.notes.items() if re.search(rf"\$\{{?{k}\b", used)]
+        body = " ".join([cmd.stdin or "", fed, said, *kept])
+        if cmd.name in ("echo", "printf", "jq", "cat", "tee"):
+            self.said = " ".join([*map(self.value, cmd.words[1:]), body])
+            self.fed[cmd.level] = self.said
         if not cmd.after:
             self.found.pop(cmd.level, None)
         for e in cmd.env if not cmd.words else [w for w in cmd.words[1:] if ASSIGN.match(w)] if cmd.name in ("export", "local", "readonly") else []:
             k, v = e.split("=", 1)
+            self.notes.pop(k, None)
+            if UNKNOWN in v and fed:
+                self.notes[k] = fed
             # 지금 브랜치를 담아 두고 다른 브랜치로 옮기는 일이 흔해, 담을 때의 이름으로 적는다
             self.vars[k.rstrip("+")] = self.value(v).replace(CURRENT, (CURRENT in v and self.branch(self.cwd)) or CURRENT)
             if UNKNOWN in v and self.found.get(cmd.level + 1):  # f=$(ls .env*)
@@ -463,7 +474,7 @@ class Scan:
             self.braces = cmd.level, self.found[cmd.level][0]
         name, args = words[0].rsplit("/", 1)[-1], words[1:]
         filled = [self.value(a) for a in args]
-        request = web.call(name, filled) or web.script(name, filled, body)
+        request = web.call(name, filled, bool(cmd.after or cmd.stdin or cmd.reads)) or web.script(name, filled, body)
         aimed = self.aimed(name, args, cmd.env, request)  # cd로 옮기기 전에 본다
         handed = self.found.get(cmd.level + 1, []) if self.takes_names(name, args) else []  # cat $(ls .env*)
         given = args + handed + (self.found.get(cmd.level, []) if cmd.piped else [])
@@ -486,9 +497,9 @@ class Scan:
         elif name == "gh":
             yield from self.gh(args, aimed, body)
         elif request:
-            yield from self.http(*request, args, aimed, body)
+            yield from self.http(request, args, aimed, body)
         elif re.fullmatch(r"(?i)(powershell|pwsh)(\.exe)?", name) and (at := next((i for i, a in enumerate(args) if re.fullmatch(r"(?i)-c(o(m(m(a(nd?)?)?)?)?)?", a)), None)) is not None:
-            for c in expand([Command(["eval", *args[at + 1:]], level=cmd.level, subshell=cmd.subshell)])[1:]:
+            for c in parse(from_powershell(" ".join(args[at + 1:]).replace(QUOTED, "$")), cmd.level + 1, cmd.subshell):
                 yield from self.rules(c)
         elif name == "harness":
             yield from self.harness(args)
@@ -774,18 +785,16 @@ class Scan:
             if sends and api_deploys(paths, [a for a in args if not api_path(self.value(a))]) or "graphql" in plain and GRAPHQL_DEPLOY.search(text):
                 yield "deploy"
 
-    def http(self, urls, sends, args, aimed, given):
+    def http(self, request, args, aimed, given):
         """curl 같은 도구로 GitHub API를 직접 부르는 명령."""
-        found = [p for p in map(web.github, urls) if p]
-        paths = [p for p in map(api_path, found) if p]
-        if any(re.fullmatch(r"/graphql/?", p, re.I) for p in found):
+        found = [(p, sends) for u, sends in request if (p := web.github(u))]
+        paths = [path for p, sends in found if sends and (path := api_path(p))]
+        if any(re.fullmatch(r"/graphql/?", p, re.I) for p, _ in found):
             text = " ".join([*args, *map(self.value, args), given])
             if GRAPHQL_MERGE.search(text):
                 yield "merge"
             if GRAPHQL_DEPLOY.search(text):
                 yield "deploy"
-        if not sends:
-            return
         if any(API_MERGE.search(p) for p in paths):
             yield "merge"
         if any((m := re.search(r"/git/refs/heads/(.+)", p, re.I)) and m[1].rstrip("/") in self.protected(aimed) for p in paths):
@@ -933,7 +942,11 @@ def find(tool, data, ctx):
     """걸린 규칙 이름들."""
     if isinstance(data.get("command"), str) and not tool.startswith("mcp__"):  # Bash, PowerShell, Monitor
         scan = Scan(ctx)
-        return [r for cmd in parse(data["command"]) for r in scan.rules(cmd)]
+        found = [r for cmd in parse(data["command"]) for r in scan.rules(cmd)]
+        if tool == "PowerShell":  # 그대로 읽은 것에 더해, PowerShell 문법을 풀어서도 읽는다
+            scan = Scan(ctx)
+            found += [r for cmd in parse(from_powershell(data["command"])) for r in scan.rules(cmd)]
+        return found
     file = data.get("file_path") or data.get("notebook_path") or data.get("path") or ""
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         return ["harness-files"] if file and Scan(ctx).closed(file) else []

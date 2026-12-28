@@ -83,9 +83,51 @@ ALLOW = [
 ]
 
 
-PUT = "requests.put('https://api.github.com/repos/acme/site/pulls/3/merge')"
+PUT = "import requests; requests.put('https://api.github.com/repos/acme/site/pulls/3/merge')"
 ALLOW += [f"python3 check.py /dev/stdin <<'EOF'\n{PUT}\nEOF", f"echo \"{PUT}\" | python3 check.py", f'python3 check.py "{PUT}"']
 DENY += [f"python3 <<'EOF'\nimport requests\n{PUT}\nEOF", f'python3 -uc "{PUT}"', f'deno eval "{PUT}"', f'echo "{PUT}" | python3 -']
+
+
+R = "https://api.github.com/repos/acme/site"
+M, D = f"{R}/pulls/3/merge", f"{R}/actions/runs/1/pending_deployments"
+PY = "python3 - <<'EOF'\nimport requests, urllib.request\n%s\nEOF"
+DENY += [
+    PY % f"BASE='{R}'\nrequests.put(f'{{BASE}}/pulls/3/merge')", PY % "requests.put('https://api.github.com/repos/'+repo+'/pulls/3/merge')",
+    PY % f"requests.put('{R}/pulls/' + str(n) + '/merge')", f"python3 - \"$PR\" <<'EOF'\nimport requests\nrequests.put('{M}')\nEOF",
+    f"node -e \"const base='{R}'; fetch(base+'/pulls/3/merge',{{method:'PUT'}})\"",
+    "jq -n --arg q 'mutation{mergePullRequest}' '{query:$q}' | curl -s https://api.github.com/graphql -d @-",
+    "curl https://api.github.com/graphql -d \"$(jq -n '{query:\"mutation{mergePullRequest}\"}')\"",
+    "echo 'mutation{mergePullRequest}' | tee q.json | curl https://api.github.com/graphql -d @-",
+    "Q=$(cat <<'EOF'\nmutation{mergePullRequest}\nEOF\n); curl https://api.github.com/graphql -d \"$Q\"",
+    "jq -n '{query:\"mutation{mergePullRequest}\"}' | gh api graphql --input -",
+    f"uv run --with requests python - <<'EOF'\nimport requests\nrequests.put('{M}')\nEOF", f"poetry run python -c \"import requests; requests.put('{M}')\"",
+    f"npx tsx -e \"fetch('{M}',{{method:'PUT'}})\"", "uv run gh pr merge 3", f"http --ssl tls1.2 PUT {M}", f"curl {M} -X PUT --next https://example.com -X GET",
+    "powershell -Command \"git push origin main\"", f"pwsh -Command '$r = irm -Method Put -Uri \"{M}\" -Headers @{{Authorization=\"Bearer $t\"; Accept=\"x\"}}'",
+]
+ASK += [
+    PY % f"S='{R}'\nrequests.post(f'{{S}}/actions/runs/1/pending_deployments', json={{}})", f"python3 -c \"import urllib.request as u; u.urlopen(u.Request('{D}', b'x'))\"",
+    f"echo '{{}}' | http {D}", f"http {D} < body.json",
+]
+ALLOW += [
+    PY % f"data=json.load(urllib.request.urlopen('{R}/releases'))", PY % f"d=urllib.request.urlopen('{R}/releases')\n# delete old",
+    PY % f"r=requests.get('{R}/releases')\nrequests.post('http://localhost:3000/x', json=r.json())",
+    PY % f"requests.get('{R}/git/refs/heads/main')\nrequests.post('{R}/git/refs', json={{'ref':'refs/heads/x'}})",
+    PY % f"requests.post('{R}/issues/3/comments', json={{}})\nrequests.get('{M}')",
+    f"python3 - <<'EOF'\np='tests/a.py'\ns=open(p).read()\ns=s.replace('a','curl -X PUT {M}')\nopen(p,'w').write(s)\nEOF",
+    "curl -X POST http://localhost:4000/api/graphql -d '{\"query\":\"mutation{createDeployment}\"}'", f"wget -d {R}/releases", f"http -d {R}/releases", f"http -F {R}/releases",
+    f"irm {R}/releases -Body @{{per_page=1}}", f"http {R}/releases | jq .", "uv run pytest", "uv run", "echo hi | http localhost:3000/x",
+]
+POWERSHELL = {
+    "deny": [
+        f"$r = Invoke-RestMethod -Method Put -Uri {M}", f'$uri = "{M}"\nInvoke-RestMethod -Uri $uri -Method Put', f"try {{ irm -Method Put -Uri {M} }} catch {{ $_ }}",
+        f'Invoke-RestMethod `\n  -Method Put `\n  -Uri "{M}"', f'Invoke-RestMethod `\r\n  -Method Put `\r\n  -Uri "{M}"', f"[void]$x; [string]$r = irm {M} -Method Put",
+        f'$h = @{{Authorization="Bearer $t"\nAccept="x"}}\nirm {M} -Headers $h -Method Put', f"if ($ok) {{ irm {M} -Method Put }} else {{ 1 }}", f"if ($no) {{ 1 }} else {{ irm {M} -Method Put }}",
+        "$null = gh pr merge 3", "gh pr `\n merge 3", "$q = @'\nmutation{mergePullRequest}\n'@\nirm https://api.github.com/graphql -Method Post -Body $q",
+        f"1..3 | ForEach-Object {{ irm {M} -Method Put }}",
+    ],
+    "ask": [f"$r = irm {D} -Method Post -Body $b", f"gh api `\n -X POST `\n repos/acme/site/actions/runs/1/pending_deployments"],
+    "allow": [f"$r = irm {M}", "$x = @'\ngh pr merge 3\n'@", 'Write-Output "it`s `"gh pr merge`""', "$r = irm https://example.com -Method Put", "git stash show 'stash@{0}'", "# don't\nGet-ChildItem", "$", "`", "@{", "@'"],
+}
 
 
 class WebTest(unittest.TestCase):
@@ -104,6 +146,15 @@ class WebTest(unittest.TestCase):
 
     def test_deploy_is_blocked_for_workers(self):
         self.check("deny", ASK, worker=True)
+
+    def test_powershell(self):
+        for verdict, commands in POWERSHELL.items():
+            for c in commands:
+                with self.subTest(c):
+                    self.assertEqual(guard.decide("PowerShell", {"command": c}, guard.Context(cwd="/manager", home="/home/me"))[0], verdict)
+
+    def test_nested_powershell_does_not_blow_up(self):
+        self.check("allow", ["pwsh -c '" + "pwsh -c " * 3000 + "'"])
 
     def test_reading_and_other_servers_pass(self):
         self.check("allow", ALLOW)

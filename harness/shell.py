@@ -246,6 +246,26 @@ class Reader:
         return self.out
 
 
+def from_powershell(text):
+    """PowerShell 명령을 이 파일이 읽는 모양으로 바꾼다. 변수에 받는 명령, 블록, 백틱을 푼다."""
+    escapes = lambda t: re.sub(r"`(\r?\n|.)", lambda m: "\\\n" if m[1][-1] == "\n" else "\\" + m[1], t)
+
+    def swap(m):
+        t = m[0]
+        if m["here"]:
+            body = t[2:-2].strip("\r\n")
+            return "'" + body.replace("'", "'\\''") + "'" if t[1] == "'" else '"' + escapes(body.replace('"', '`"')) + '"'
+        if m["set"]:  # 글을 담으면 변수로 기억하고, 명령의 결과를 담으면 그 명령만 남긴다
+            return f"\n{m['var']}=" if re.match(r"@?['\"]", text[m.end():m.end() + 2]) else "\n"
+        if m["hash"]:
+            return escapes(re.sub(r"[;\r\n]+", " ", t))
+        return "\n" if m["block"] else escapes(t)
+
+    return re.sub(r"""(?P<here>@'\r?\n.*?\n'@|@"\r?\n.*?\n"@)|'[^']*'|"(?:`.|[^"`])*"|(?<!\S)\#[^\n]*|(?P<hash>@\{(?:[^{}]|@\{[^{}]*\})*\})|\$\{\w+\}"""
+                  r"""|(?P<set>(?:^|(?<=[\n;{(]))[ \t]*(?:\[[\w.\[\]]+\][ \t]*)?\$(?:\w+:)?(?P<var>\w+)[ \t]*=(?!=)[ \t]*)"""
+                  r"""|(?P<block>\b(?:try|finally|else|do)\s*\{|\bcatch\b[^{\n]*\{|[{}])|`(?:\r?\n|.)""", swap, text, flags=re.S | re.I)
+
+
 def unwrap(cmd):
     """앞에 붙은 예약어, 변수, sudo 같은 감싸는 명령을 벗긴다."""
     words, env, piped = list(cmd.words), list(cmd.env), cmd.piped
