@@ -1,10 +1,12 @@
 """이 기기의 도구와 상태 폴더 점검."""
+import os
 import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from harness import config
+from harness import config, guard_hook
 from harness.store import HarnessError
 
 MIN_CLAUDE = (2, 1, 295)  # 훅의 onFailure 설정이 생긴 버전
@@ -75,10 +77,24 @@ def check_state():
     return [("상태 폴더", *(("warn", trouble) if trouble else ("ok", "정상"))), ("상태 레포", *check_remote(remote))]
 
 
+def check_guard():
+    on = config.load().get("guard_projects", [])
+    if not on:
+        return "ok", "켜진 프로젝트가 없습니다."
+    log = config.config_dir() / "log"
+    if log.exists() and not (log.is_dir() and os.access(log, os.W_OK)):
+        return "warn", f"기록을 쓸 수 없습니다. 검사는 동작합니다: {log}"
+    if not Path(config.load().get("guard_command", "")).is_file():
+        return "fail", "설치된 harness가 없어져 모든 도구 호출이 막힙니다. 다시 설치하거나 harness guard uninstall로 끄세요."
+    if lost := [f for slug in on for f in guard_hook.missing(slug)]:
+        return "fail", "켜 두었는데 훅이 없는 폴더가 있습니다. harness guard install로 다시 넣으세요: " + ", ".join(lost)
+    return "ok", ", ".join(on)
+
+
 def check_all():
     jobs = [("git", check_tool, "git", "fail"), ("GitHub CLI", check_gh), ("Claude Code", check_claude),
             ("Codex", check_tool, "codex", "warn"), ("Orca", check_tool, "orca", "warn")]
     with ThreadPoolExecutor() as pool:
         futures = [(name, pool.submit(fn, *args)) for name, fn, *args in jobs]
         state = pool.submit(check_state)
-        return [(name, *f.result()) for name, f in futures] + state.result()
+        return [(name, *f.result()) for name, f in futures] + [("실행 전 검사", *check_guard())] + state.result()

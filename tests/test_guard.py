@@ -1,0 +1,495 @@
+import io
+import json
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness import config, doctor, guard, guard_hook
+from harness.store import HarnessError, Refused
+from tests.helpers import TempCase, git
+
+HOME = "/home/me"
+
+
+def ctx(worker=False, branch="feat/x", **more):
+    return guard.Context(worker=worker, cwd="/repo", home=HOME, protected={"main", "master", "develop"},
+                         closed=[f"{HOME}/.config/agent-harness", "/state"], branch=lambda path: branch,
+                         deploy=["npm run ship", "./deploy.sh"], paid=["acme upgrade"], **more)
+
+
+def bash(command, **kw):
+    return guard.decide("Bash", {"command": command}, ctx(**kw))[0]
+
+
+class TableTest(unittest.TestCase):
+    def check(self, verdict, commands, **kw):
+        for c in commands:
+            with self.subTest(c):
+                self.assertEqual(bash(c, **kw), verdict)
+
+    def test_secrets(self):
+        self.check("deny", [
+            'echo "$(gh auth token)"', "gh auth token", "gh auth status --show-token", "gh auth status -t", "cat .env",
+            'echo "$(cat .env)"', "cat < .env", "head -3 app/.env.local", "printenv", "env", "env | sort", "export -p",
+            "printenv GITHUB_TOKEN", "echo $GITHUB_TOKEN", 'echo "key: ${API_KEY}"', "cat ~/.ssh/id_ed25519",
+            "base64 cert/server.pem", "grep KEY .env", "sudo cat .env", "x=`cat .env`", "cat ~/.aws/credentials", "diff <(cat .env) a",
+            "cat .en''v", "cat \\.env", "/bin/cat .env", "command cat .env", "cat ~/.config/gh/hosts.yml", "xargs cat .env",
+            "if true; then cat .env; fi", "(cat .env)", "{ cat .env; }", "cd app && cat .env", "tail -f .env.production"])
+        self.check("allow", [
+            "echo 'gh auth token 금지'", "cat .env.example", "cat .env.sample", "echo '$(cat .env)'", "echo '$API_KEY'", "gh auth status",
+            "printenv PATH", "env FOO=1 npm test", "ls -la .env", "cp .env.example .env", "source .env && npm test", "echo $HOME",
+            "grep -n '.env' .gitignore", "grep -c KEY .env", "grep -q KEY .env", "cat ~/.ssh/id_ed25519.pub", "echo \\$API_KEY",
+            "set -e", "export A=1", "cat README.md # cat .env", "cat environment.ts", "echo $MONKEY", "open -R key.pem"])
+
+    def test_bypass(self):
+        self.check("deny", [
+            'git commit -n -m "x"', 'git commit -nm "x"', "git commit -anm x", "git commit --no-verify -m x", "git push --no-verify origin feat/x",
+            "claude --dangerously-skip-permissions", "codex --yolo", "codex exec --dangerously-bypass-approvals-and-sandbox x",
+            "claude -p x --permission-mode bypassPermissions", "claude --permission-mode=bypassPermissions",
+            "git -c core.hooksPath=/dev/null commit -m x", "npx claude --dangerously-skip-permissions"])
+        self.check("allow", [
+            'git commit -m "--no-verify 금지 설명"', 'git commit -m "-n 옵션"', "git commit -am x", "git commit -m -n", "git log -n 3",
+            "grep -rn -- --yolo docs", 'echo "--dangerously-skip-permissions"', "git commit -F- <<'EOF'\n--no-verify 설명\nEOF",
+            "git push -n origin feat/x", "codex exec x", "sed -n 3p a.txt"])
+
+    def test_push(self):
+        self.check("deny", [
+            "git push origin main", "git push origin HEAD:main", "git push origin +main", "git push origin :main", "git push -f origin main",
+            "git push origin feat/x:refs/heads/main", "FOO=1 git -C app push origin main", "git push --delete origin main",
+            "git push origin --delete main", "git push --mirror", "git push --all origin", "git push origin develop",
+            "git switch main && git push", "git checkout main; git push origin HEAD", "git push -u origin main", "git push -o x origin main"])
+        self.check("allow", [
+            "git push", "git push -u origin feat/x", "git push --force-with-lease", "git push -f origin feat/x", "git -C app push origin feat/x",
+            "git push origin feat/main", "git push origin main:feat/copy", "git push origin --delete feat/old", "git push --tags origin v1.0",
+            "git checkout -b fix/y && git push -u origin fix/y", "git fetch origin main", "git push origin HEAD"])
+        self.check("deny", ["git push", "git push --force", "git push origin HEAD", "git push origin", "git push origin @"], branch="main")
+        self.check("allow", ["git checkout -b fix/y && git push -u origin HEAD", "git switch -c fix/y; git push"], branch="main")
+
+    def test_merge(self):
+        self.check("deny", [
+            "gh pr merge 3", "gh pr merge --auto --squash", "gh -R o/r pr merge 3", "gh pr -R o/r merge 3", "bash <<EOF\ngh pr merge 3\nEOF",
+            "bash -c 'gh pr merge 3'", 'sh -lc "cd a && gh pr merge 3"', "eval 'gh pr merge 3'", "gh api -X PUT repos/o/r/pulls/3/merge",
+            "gh api repos/o/r/pulls/3/merge --method PUT", "gh api graphql -f query='mutation { mergePullRequest(input: {}) }'",
+            "gh api -X DELETE repos/o/r/git/refs/heads/main", "gh api repos/o/r/merges -f base=main -f head=x",
+            "cat <<EOF\n$(gh pr merge 3)\nEOF", "echo a\ngh pr merge 3", "time gh pr merge 3", "bash <<< 'gh pr merge 3'"])
+        self.check("allow", [
+            "cat > a.md <<'EOF'\ngh pr merge 3\nEOF", "cat > a.md <<EOF\ngh pr merge 3\nEOF", "gh pr view 3", 'gh pr comment 3 -b "gh pr merge 금지"',
+            "gh api repos/o/r/pulls/3/merge", "gh api repos/o/r/pulls/3", "gh pr create --title 'pr merge'", "git merge feat/x", "gh pr list --search merge",
+            "cat <<'EOF'\n$(gh pr merge 3)\nEOF"])
+
+    def test_harness_files(self):
+        self.check("deny", [
+            f"rm {HOME}/.config/agent-harness/config.json", "echo {} > ~/.config/agent-harness/config.json", "rm -rf /state/projects",
+            "cd /state && git reset --hard HEAD~1", "git -C /state commit -m x", "sed -i '' s/a/b/ /state/projects/a/project.json",
+            "tee /state/a.json < b", 'echo x >> "$HOME/.config/agent-harness/log/a"', "cd /state/projects; echo x > a.json",
+            "harness guard uninstall sample", "python3 -m harness guard uninstall sample"])
+        self.check("allow", ["cat /state/projects/a/project.json", "git -C /state log --oneline", "ls ~/.config/agent-harness",
+                             "cp /state/a.json /tmp/a.json", "rm /stateful/a", "harness task start sample T1", "harness guard install sample"])
+        for tool in ("Write", "Edit"):
+            self.assertEqual(guard.decide(tool, {"file_path": "/state/projects/a.json"}, ctx())[0], "deny")
+            self.assertEqual(guard.decide(tool, {"file_path": "/repo/a.json"}, ctx())[0], "allow")
+
+    def test_worker_cannot_change_harness_state(self):
+        self.check("deny", ["harness task finish sample T1 --pr 3", "python -m harness verify record sample T1", "harness decision answer s D1 --answer 1",
+                            "harness guard install sample", "harness sync", "/opt/bin/harness task done s T1", "AGENT_HARNESS_HOME=/x harness task done s T1",
+                            "harness init --state-dir x", "harness learn answer s L1"], worker=True)
+        self.check("allow", ["harness status", "harness task brief s T1", "harness verify show s T1", "harness risk s T1", "harness decision list",
+                             "harness --version", "harness doctor", "python -m harness.writing --range a..b"], worker=True)
+
+    ASK = ["vercel --prod", "vercel deploy --prod --yes", "npx vercel@latest --prod", "npm run ship", "npm run ship -- --fast", "./deploy.sh prod",
+           "npm publish", "terraform apply -auto-approve", "kubectl apply -f a.yml", "eas submit -p ios", "supabase db push", "pnpm run deploy",
+           "yarn deploy", "ssh prod 'sudo systemctl restart app'", "scp app.jar me@host:/srv/", "cd infra && terraform destroy", "acme upgrade pro",
+           "supabase projects create x", "aws ec2 run-instances --count 1", "gh workflow run deploy.yml", "vercel domains buy a.com", "make deploy",
+           "fly deploy", "eas update --channel production", "docker compose up -d && firebase deploy", "gh release create v1"]
+
+    def test_deploy_and_paid(self):
+        self.check("ask", self.ASK)
+        self.check("allow", ["vercel", "vercel ls", "vercel env ls", "npm run build", "npm run shipping", "terraform plan", "kubectl get pods", "eas build -p ios",
+                             "supabase start", "supabase db reset", "echo 'vercel --prod'", 'git commit -m "npm publish 준비"', "cat deploy.sh",
+                             "eas update --branch preview", "ssh host uptime", "npm test", "npm pack", "grep -rn 'terraform apply' docs", "ls deploy"])
+
+    def test_worker_is_not_asked(self):
+        verdict, rule, reason = guard.decide("Bash", {"command": "vercel --prod"}, ctx(worker=True))
+        self.assertEqual((verdict, rule), ("deny", "deploy"))
+        self.assertIn("매니저", reason)
+
+    def test_worst_part_decides(self):
+        self.check("deny", ["vercel --prod && git push origin main", "npm test; vercel --prod; cat .env"])
+
+    def test_unknown_commands_pass(self):
+        self.check("allow", ["", "foo --bar", "echo 'unclosed", "echo $((1+2))", "for i in 1 2; do echo $i; done", "a() { ls; }; a",
+                             "python3 - <<'EOF'\nprint('x')\nEOF", "echo a & wait", "ls 2>&1 | tee out.txt", "[[ -f a ]] && ls", "case x in a) ls;; esac"])
+
+    def test_heredoc_message_does_not_hide_or_invent_commands(self):
+        for body in ("fix: don't break", 'say "hi', "(열린 괄호", "닫힌 괄호)", "1) 검사\n2) `gh pr merge` 막기", "`cat .env` 막기"):
+            text = f"git commit -m \"$(cat <<'E'\n{body}\nE\n)\""
+            self.check("allow", [text, text + " && git push origin feat/x"])
+            self.check("deny", [text + " && git push origin main", text + "\ngh pr merge 1 --squash"])
+        self.check("deny", ['x="$(case a in a) ls;; esac)"; gh pr merge 1', "echo $((1 + (2))) && gh pr merge 1", 'echo "$(echo $(cat .env))"'])
+
+    def test_options_before_subcommand(self):
+        self.check("ask", [
+            "kubectl -n prod apply -f x", "kubectl --context prod apply -f x", "terraform -chdir=infra apply", "aws --profile p s3 sync a s3://b",
+            "supabase --debug db push", "npm --prefix web publish", "pnpm -r publish", "pnpm --filter web run deploy", "npm run -w web deploy",
+            "npm -w web run deploy", "vercel deploy --target production", "pnpm exec vercel --prod", "yarn vercel --prod", "bun x vercel --prod",
+            "kubectl rollout restart deploy/x", "npx --package vercel vercel --prod"])
+
+    def test_reading_deploy_state_is_not_asked(self):
+        self.check("allow", [
+            "kubectl rollout status deploy/x", "kubectl apply --dry-run=client -f x", "npm publish --dry-run", "terraform apply --help", "make -n deploy",
+            "vercel alias ls", "vercel logs --prod", "aws s3 sync s3://b ./local", "ssh host 'journalctl -u deploy --since today'", "ssh host 'ls /srv/deploy'"])
+        self.check("ask", ["ssh -p 22 me@host 'cd /srv && ./deploy.sh'", "ssh host docker compose up -d", "ssh host 'bash /srv/deploy.sh'"])
+
+    def test_registered_commands_match_how_they_are_run(self):
+        def run(own, command):
+            c = ctx()
+            c.deploy = [own]
+            return guard.decide("Bash", {"command": command}, c)[0]
+        for own in ("cd infra && ./deploy.sh", "ENV=prod ./deploy.sh", "sudo ./deploy.sh", "npx release", "./deploy.sh 'a b'"):
+            with self.subTest(own):
+                self.assertEqual(run(own, own), "ask")
+        for command in ("bash ./deploy.sh", "infra/deploy.sh prod", "cd infra; ./deploy.sh"):
+            self.assertEqual(run("./deploy.sh", command), "ask")
+        self.assertEqual(run("./deploy.sh", "cat deploy.sh"), "allow")
+        self.assertEqual(run("cd infra && ./deploy.sh", "cd infra && ls"), "allow")
+
+    def test_push_target_from_variable(self):
+        texts = ['git push -u origin "$(git branch --show-current)"', 'b=$(git branch --show-current)\ngit push -u origin "$b"',
+                 'cd "$(git rev-parse --show-toplevel)" && git push', 'cd "$REPO" && git push', "cd - && git push"]
+        self.check("deny", texts + ['BRANCH=main\ngit push origin "$BRANCH"'], branch="main")
+        self.check("allow", texts)
+        self.check("deny", ['BRANCH=main\ngit push origin "$BRANCH"', 'export B=main; git push origin HEAD:$B'])
+
+    def test_moving_to_another_branch_first(self):
+        self.check("allow", [
+            "git checkout feat/y && git push", "git checkout --track origin/feat/z && git push", "gh pr checkout 3 && git push",
+            "git worktree add ../w -b feat/z && cd ../w && git push -u origin HEAD", "git switch -c feat/y\ncd sub\ngit push", "git push --tags"], branch="main")
+        self.check("deny", ["git checkout a.txt && git push", "git worktree add ../w -b feat/z && git push", "git push --tags origin main"], branch="main")
+
+    def test_secret_files_in_common_shapes(self):
+        self.check("deny", [
+            "cat .env*", "cat .env{,.local}", "find . -name .env -exec cat {} \\;", 'find . -name ".env*" | xargs cat', "git show HEAD:.env", "git diff .env",
+            "ssh h 'cat /srv/app/.env'", "docker exec x env", "docker exec -it x sh -c 'cat .env'", "kubectl exec pod -- printenv", "grep -r --include=.env KEY ."])
+        self.check("allow", [
+            "find . -name .env", "find . -name '*.py' -exec cat {} \\;", "git diff --stat .env", "git log --oneline -- .env", "git diff -- . ':!.env'",
+            "git add .env.example", "docker exec x ls", "cat *.json", "cat *", "git show HEAD:src/a.py"])
+
+    def test_not_a_secret(self):
+        self.check("allow", [
+            'for key in a b; do echo "$key"; done', 'while IFS== read -r key val; do echo "$key"; done < x.txt', 'echo "$cache_key"',
+            'echo "TOKEN_COUNT=$TOKEN_COUNT"', "grep -r foo . --exclude .env", "rg -n foo --glob '!*.key'", "grep -A 3 .env README.md", "command -v env",
+            'echo "${API_KEY:+있음}"'])
+        self.check("deny", ["echo $KEY", "echo $STRIPE_KEY", "grep -A 3 KEY .env", "rg -n -e KEY .env", 'echo "${API_KEY:-x}"'])
+
+    def test_windows_paths(self):
+        c = ctx()
+        c.home, c.closed = "C:/Users/me", ["C:/Users/me/.config/agent-harness"]
+        for p in ("/c/Users/me/.config/agent-harness/config.json", "C:/Users/me/.config/agent-harness/config.json", "~/.config/agent-harness/config.json"):
+            with self.subTest(p):
+                self.assertEqual(guard.decide("Bash", {"command": f"rm {p}"}, c)[0], "deny")
+
+    def test_outline_has_no_arguments(self):
+        for command, name in (("kubectl --token abc123 get pods", "kubectl get"), ("fly --access-token abc123 status", "fly status"),
+                              ("kubectl --new-option abc123 get pods", "kubectl"), ("rsync -a dist/ me@h:/srv", "rsync")):
+            self.assertEqual(guard.outline(command), name)
+        self.assertEqual(guard.outline("export DB_PASS=hunter2; mysql -phunter2 && git -C a push origin main"), "export; mysql; git push")
+
+
+    def test_upload_target_with_options_after_it(self):
+        self.check("ask", [
+            "aws s3 sync dist s3://b --exclude '*.map'", "aws s3 sync dist s3://b --delete --cache-control max-age=60", "aws s3 sync dist s3://b --acl public-read",
+            "aws s3 sync --exclude '*.map' dist s3://b", "aws s3 sync dist s3://b --new-option x", "aws s3 sync s3://a s3://b", "aws s3 sync dist $BUCKET",
+            "rsync -avz dist/ me@h:/srv --exclude node_modules", "rsync -avz dist/ me@h:/srv -e ssh", "scp -i key app.jar me@h:/srv"])
+        self.check("allow", ["aws s3 sync s3://b ./l --exclude '*.map'", "rsync -avz -e ssh me@h:/srv/log ./", "scp me@h:/srv/log ."])
+
+    def test_names_left_out_of_find(self):
+        self.check("allow", [
+            "find . -name '*.ts' -not -name '.env*' | xargs cat", "find . -name '*.ts' ! -name '.env*' -exec cat {} \\;",
+            "find . -name .env; ls *.ts | xargs cat", "find . -name .env || ls | xargs cat", "find . -path ./.env -prune -o -name '*.ts' -print | xargs grep foo"])
+        self.check("deny", ["find . -name .env | xargs -I{} cat {}", "find . -name .env | head -1 | xargs cat", "find . -name .env | xargs cat $(echo -n)",
+                            "find . -name a -o -name .env | xargs cat", "find . -name .env |& xargs cat"])
+
+    def test_search_that_shows_only_names(self):
+        self.check("allow", ["rg --files -g '.env*'", "rg --files --hidden -g '.env*' .", "grep -rL --include=.env KEY .", "git diff --quiet .env"])
+        self.check("deny", ["rg -L -g .env KEY", "git diff .env"])
+
+    def test_escaped_text_in_open_heredoc(self):
+        self.check("allow", [
+            "gh pr create --title x --body \"$(cat <<EOF\n- \\`gh pr merge 3\\` 막기\nEOF\n)\"", "cat > n.md <<EOF\n- \\`cat .env 파일\\` 막기\nEOF",
+            "cat > n.md <<EOF\n\\$(cat .env) 막기\nEOF", "cat <<EOF\n`date` gh pr merge 1 `pwd`\nEOF"])
+        self.check("deny", ["cat <<EOF\n\\`x\\` `gh pr merge 1`\nEOF", "cat <<EOF\n`date` $(cat .env)\nEOF"])
+
+    def test_commands_sent_to_ssh_by_heredoc(self):
+        self.check("ask", ["ssh h <<'EOF'\ncd /srv\ndocker compose up -d\nEOF", "ssh h bash -s <<'EOF'\n./deploy.sh\nEOF"])
+        self.check("deny", ["ssh h <<'EOF'\ncat /srv/.env\nEOF", "docker exec -i x sh <<'EOF'\ncat .env\nEOF"])
+        self.check("allow", ["ssh h <<'EOF'\nuptime\nEOF", "ssh h 'cat > a.txt' <<'EOF'\ncat .env\nEOF", "ssh h './deploy.sh --dry-run'"])
+
+    def test_branch_kept_in_a_variable(self):
+        self.check("allow", ['b=$(git branch --show-current)\ngit checkout main\ngit pull\ngit push origin "$b"',
+                             'b=$(git branch --show-current); git checkout main && git pull && git checkout "$b" && git push'])
+        self.check("deny", ['git checkout main; b=$(git branch --show-current); git push origin "$b"'])
+
+    def test_loop_variables(self):
+        self.check("allow", ['for pat in a b; do echo "== $pat"; rg "$pat"; done', 'for token in a b; do echo "$token"; done'])
+        self.check("deny", ["echo $token", "echo $PAT", "echo $GH_PAT"])
+
+    def test_tools_under_other_names(self):
+        self.check("ask", ["yarn workspace web deploy", "yarn workspace web run deploy", "npx eas-cli submit", "npx eas-cli@latest update --channel production",
+                           "npx firebase-tools deploy", "kubectl --token abc apply -f x", "firebase --token abc deploy", "npm --registry https://r publish"])
+        self.check("allow", ["yarn workspace web build", "yarn workspace deploy build"])
+
+    def test_registered_script_with_host_option(self):
+        self.check("ask", ["./deploy.sh -h prod.example.com"])
+        self.check("allow", ["./deploy.sh --help", "terraform apply -h"])
+
+    def test_quotes_and_shifts_do_not_hide_commands(self):
+        self.check("deny", ["git commit -m $'don\\'t' && git push origin main", "(( x = 1 << 2 ))\ngit push origin main",
+                            "for ((i=0; i<3; i++)); do gh pr merge $i; done", "((ls); gh pr merge 1)", "if (( 1 << 2 )); then gh pr merge 1; fi",
+                            "(( x = $(gh pr merge 1) ))"])
+        self.check("allow", ["git commit -m $'gh pr merge\\n' && ls", "echo $((1<<2)); ls"])
+
+
+class ToolTest(unittest.TestCase):
+    def decide(self, tool, **kw):
+        return guard.decide(tool, kw, ctx())[0]
+
+    def test_read(self):
+        self.assertEqual(self.decide("Read", file_path="/repo/.env"), "deny")
+        self.assertEqual(self.decide("Read", file_path="/repo/.env.example"), "allow")
+        self.assertEqual(self.decide("Grep", pattern="KEY", path="/repo/.env", output_mode="content"), "deny")
+
+        self.assertEqual(self.decide("Grep", pattern="KEY", path="/repo", glob=".env", output_mode="content"), "deny")
+        self.assertEqual(self.decide("Grep", pattern="KEY", path="/repo", glob=".env"), "allow")
+
+    def test_other_shell_tools(self):
+        for tool in ("Monitor", "PowerShell"):
+            self.assertEqual(self.decide(tool, command="git push origin main"), "deny")
+
+    def test_mcp(self):
+        self.assertEqual(self.decide("mcp__github__merge_pull_request", number=1), "deny")
+        for name in ("mcp__vercel__deploy_to_vercel", "mcp__supabase__create_project", "mcp__supabase__apply_migration"):
+            self.assertEqual(self.decide(name), "ask")
+        for name in ("mcp__vercel__list_deployments", "mcp__github__list_pulls", "WebSearch", "Task"):
+            self.assertEqual(self.decide(name), "allow")
+
+    def test_questions_to_user_are_left_alone(self):
+        for name in ("AskUserQuestion", "ExitPlanMode"):
+            self.assertEqual(self.decide(name), "pass")
+
+
+class MaskTest(unittest.TestCase):
+    def test_secrets_are_masked(self):
+        for text, secret in (("curl -H 'Authorization: Bearer abc.def'", "abc.def"), ("PASSWORD=hunter2 run", "hunter2"),
+                             ("git clone https://me:pw123@host/x", "pw123"), ("x ghp_" + "a1" * 18, "ghp_a1"), ("login --token s3cr3t", "s3cr3t"),
+                             ("x sk-ant-" + "b2" * 20, "sk-ant-b2")):
+            with self.subTest(text):
+                self.assertNotIn(secret, guard_hook.mask(text))
+        for text in ("curl -d '{\"password\":\"hunter2\"}' x", "mysql -phunter2", "curl -u me:hunter2 x", "export DB_PASS=hunter2", "sshpass -p hunter2 ssh x",
+                     "redis-cli -a hunter2", "curl -H 'Cookie: session=hunter2; b=hunter2'", "curl -H 'Authorization: hunter2'", "curl x?key=hunter2",
+                     "gh secret set API_KEY --body hunter2", "x " * 190 + "password=hunter2hunter2" * 9):
+            with self.subTest(text):
+                self.assertNotIn("hunter2", guard_hook.mask(text))
+        self.assertEqual(guard_hook.mask("npm test"), "npm test")
+
+    def test_long_words_are_fast(self):
+        start = time.process_time()  # 다른 프로그램이 바빠도 흔들리지 않는다
+        for word in ("aB3", "token", "token=", "a-"):
+            guard_hook.mask("echo " + word * 20000)
+            guard.decide("Bash", {"command": "echo " + word * 20000}, ctx())
+        self.assertLess(time.process_time() - start, 5)
+        self.assertEqual(bash("jq -r --arg d x '" + "{number,title,state,url} | " * 40 + "' a.json"), "allow")
+        self.assertEqual(bash("cat " + "{a,b,c,d}" * 40), "allow")
+        self.assertLess(time.process_time() - start, 5)
+
+
+class HookTest(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.ok("init", "--state-dir", self.state, "--machine", "test-pc")
+        self.repo = self.tmp / "sample"
+        git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
+        self.ok("project", "add", "sample", "--repo", "o/sample", "--local-path", self.repo, "--deploy-command", "make release")
+
+    def hook(self, command=None, raw=None, args=(), folder=None, **more):
+        data = raw if raw is not None else json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(folder or self.repo), **more})
+        err, stdin = io.StringIO(), mock.Mock(buffer=io.BytesIO(data.encode()))
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(folder or self.repo)}), mock.patch.object(sys, "stdin", stdin):
+            code, out, err = self.cli("guard", *args)
+        return code, json.loads(out)["hookSpecificOutput"] if out.strip() else None, err
+
+    def test_answers(self):
+        self.assertEqual(self.hook("ls")[1]["permissionDecision"], "allow")
+        self.assertEqual(self.hook("make release")[1]["permissionDecision"], "ask")
+        code, out, _ = self.hook("git push")  # main에 있다
+        self.assertEqual((code, out["permissionDecision"]), (0, "deny"))
+        self.assertTrue(out["permissionDecisionReason"])
+        self.assertIsNone(self.hook(raw=json.dumps({"tool_name": "AskUserQuestion", "tool_input": {}}))[1])
+
+    def test_worker_folder(self):
+        folder = self.tmp / "work"
+        folder.mkdir()
+        config.set_worker("sample/T1/run-1", {"path": str(folder), "role": "implement", "handle": "x"})
+        self.assertEqual(self.hook("make release", folder=folder)[1]["permissionDecision"], "deny")
+        self.assertEqual(self.hook("harness task done sample T1", folder=folder)[1]["permissionDecision"], "deny")
+
+    def test_broken_input_blocks(self):
+        for raw in ("", "{", "[]", "{}", '{"tool_name": "Bash", "tool_input": "x"}', '{"tool_name": "Bash", "tool_input": {"command": 3}}'):
+            with self.subTest(raw):
+                code, _, err = self.hook(raw=raw)
+                self.assertEqual(code, 2)
+                self.assertIn("guard uninstall", err)
+
+    def test_bug_in_guard_blocks(self):
+        with mock.patch.object(guard, "decide", side_effect=RuntimeError("버그")):
+            self.assertEqual(self.hook("ls")[0], 2)
+
+    def test_works_without_settings_or_state(self):
+        with mock.patch.dict(os.environ, {"AGENT_HARNESS_HOME": str(self.tmp / "none")}):
+            self.assertEqual(self.hook("ls")[1]["permissionDecision"], "allow")
+            self.assertEqual(self.hook("cat .env")[1]["permissionDecision"], "deny")
+
+    def test_codex_gets_only_what_it_supports(self):
+        self.assertEqual(self.hook("ls", args=("--codex",))[:2], (0, None))
+        self.assertEqual(self.hook("make release", args=("--codex",))[1]["permissionDecision"], "deny")
+
+    def test_log_and_stats(self):
+        for c in ("ls", "ls", "cat .env", "make release", "curl -H 'Authorization: Bearer abc'"):
+            self.hook(c)
+        rows = guard_hook.records()
+        self.assertEqual([r["verdict"] for r in rows], ["allow", "allow", "deny", "ask", "allow"])
+        self.assertEqual((rows[0]["project"], rows[0]["who"]), ("sample", "manager"))
+        self.assertNotIn("Bearer abc", json.dumps(rows))
+        self.assertEqual((rows[0]["text"], rows[4]["text"]), ("ls", "curl"))
+        self.assertIn("cat .env", rows[2]["text"])
+        stats = json.loads(self.ok("guard", "stats", "--json"))
+        self.assertEqual((stats["total"], stats["ask"], stats["deny"]), (5, 1, 1))
+
+    def test_log_failure_does_not_block(self):
+        log = config.config_dir() / "log"
+        log.write_text("파일", encoding="utf-8")
+        self.assertEqual(self.hook("ls")[1]["permissionDecision"], "allow")
+
+    def test_strange_letters_do_not_block(self):
+        raw = '{"tool_name": "Bash", "tool_input": {"command": "echo \\ud83d --no-verify; \\ud83d"}}'
+        self.assertEqual(self.hook(raw=raw)[1]["permissionDecision"], "allow")
+        self.assertEqual(len(guard_hook.records()), 1)
+
+    def test_registered_command_must_be_one(self):
+        for bad in ("a && b", "cd x", " "):
+            with self.subTest(bad):
+                self.assertNotEqual(self.cli("project", "set", "sample", "--deploy-command", bad)[0], 0)
+
+
+class DoctorTest(TempCase):
+    def test_log_that_cannot_be_written_is_reported(self):
+        self.assertEqual(doctor.check_guard()[0], "ok")
+        config.config_dir().mkdir(exist_ok=True)
+        (config.config_dir() / "log").write_text("파일", encoding="utf-8")
+        with config.edit() as c:
+            c["guard_projects"] = ["sample"]
+        self.assertEqual(doctor.check_guard()[0], "warn")
+
+
+class InstallTest(HookTest):
+    def install(self, exe="/opt/harness/bin/harness"):
+        with mock.patch.object(guard_hook, "executable", return_value=exe):
+            return self.ok("guard", "install", "sample")
+
+    def settings(self):
+        return json.loads((self.repo / ".claude/settings.local.json").read_text(encoding="utf-8"))
+
+    def test_install_keeps_other_settings_and_uninstall_restores(self):
+        f = self.repo / ".claude/settings.local.json"
+        f.parent.mkdir()
+        before = {"permissions": {"ask": ["Bash(git push:*)"]}, "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}]}]}}
+        f.write_text(json.dumps(before), encoding="utf-8")
+        out = self.install()
+        self.assertIn("Bash(git push:*)", out)
+        self.assertIn("other", out)
+        self.install()
+        s = self.settings()
+        self.assertEqual(len(s["hooks"]["PreToolUse"]), 2)
+        h = s["hooks"]["PreToolUse"][1]["hooks"][0]
+        self.assertEqual((h["command"], h["args"], h["onFailure"]), ("/opt/harness/bin/harness", ["guard"], "block"))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.ok("guard", "uninstall", "sample")
+        self.assertEqual(self.settings(), before)
+
+    def test_nothing_is_installed_by_default(self):
+        self.assertFalse(guard_hook.enabled("sample"))
+        self.assertFalse((self.repo / ".claude").exists())
+
+    def test_development_folder_is_refused(self):
+        with self.assertRaises(Refused):
+            guard_hook.executable()
+
+    def test_broken_settings_are_not_overwritten(self):
+        f = self.repo / ".claude/settings.local.json"
+        f.parent.mkdir()
+        f.write_text("{", encoding="utf-8")
+        with mock.patch.object(guard_hook, "executable", return_value="/x"), self.assertRaises(HarnessError):
+            guard_hook.install("sample")
+        self.assertEqual(f.read_text(encoding="utf-8"), "{")
+
+    def test_agent_cannot_edit_the_hook_file(self):
+        def edit():
+            raw = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(self.repo / ".claude/settings.local.json")}, "cwd": str(self.repo)})
+            return self.hook(raw=raw)[1]["permissionDecision"]
+        self.assertEqual(edit(), "allow")
+        self.install()
+        self.assertEqual(edit(), "deny")
+
+    def test_doctor_finds_missing_hook(self):
+        exe = self.tmp / "harness"
+        exe.write_text("", encoding="utf-8")
+        self.install(str(exe))
+        self.assertEqual(doctor.check_guard()[0], "ok")
+        (self.repo / ".claude/settings.local.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(doctor.check_guard()[0], "fail")
+
+    def worker(self):
+        folder = self.tmp / "work"
+        git(self.tmp, "init", "-q", str(folder))
+        config.set_worker("sample/T1/run-1", {"path": str(folder), "role": "implement", "handle": "x"})
+        return folder
+
+    def test_worker_folder_gets_hook_only_when_enabled(self):
+        folder = self.worker()
+        guard_hook.prepare("sample", folder)
+        self.assertFalse((folder / ".claude").exists())
+        self.install()
+        guard_hook.prepare("sample", folder)
+        self.assertTrue((folder / ".claude/settings.local.json").exists())
+
+    def test_uninstall_goes_on_after_a_failure(self):
+        folder = self.worker()
+        self.install()
+        guard_hook.prepare("sample", folder)
+        (self.repo / ".claude/settings.local.json").write_text("{", encoding="utf-8")
+        code, out, _ = self.cli("guard", "uninstall", "sample")
+        self.assertEqual(code, 1)
+        self.assertIn(str(self.repo), out)
+        self.assertNotIn("PreToolUse", (folder / ".claude/settings.local.json").read_text(encoding="utf-8"))
+        self.assertFalse(guard_hook.enabled("sample"))
+
+    def test_empty_hooks_and_missing_repo(self):
+        f = self.repo / ".claude/settings.local.json"
+        f.parent.mkdir()
+        f.write_text('{"hooks": null, "permissions": null}', encoding="utf-8")
+        self.install()
+        self.repo.rename(self.tmp / "moved")
+        self.ok("guard", "uninstall", "sample")
+
+    @unittest.skipIf(os.name == "nt", "심볼릭 링크")
+    def test_link_is_kept(self):
+        real = self.tmp / "mine.json"
+        real.write_text("{}", encoding="utf-8")
+        f = self.repo / ".claude/settings.local.json"
+        f.parent.mkdir()
+        f.symlink_to(real)
+        self.install()
+        self.assertTrue(f.is_symlink())
+        self.assertIn("PreToolUse", real.read_text(encoding="utf-8"))
