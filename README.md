@@ -2,7 +2,7 @@
 
 AI 코딩 에이전트 여러 개가 계획, 구현, 검증을 나눠 맡고 사람은 결정만 하도록 돕는 하네스다.
 
-지금은 만드는 중이다. 상태를 저장하고 프로젝트를 등록하는 골격까지 있다. 워커를 띄우는 기능은 아직 없다.
+지금은 만드는 중이다. 상태를 저장하고 작업을 워커에게 맡기는 데까지 있다. 검증과 위험도 판정은 아직 없다.
 
 ## 왜 만드나
 
@@ -36,6 +36,8 @@ python3 -m pip install .
 harness init --state-dir <빈 폴더나 빈 비공개 레포를 복제한 폴더>
 harness doctor
 harness project add sample --repo owner/sample --test-command "npm test"
+harness task add sample --file task.json
+harness task start sample T1
 harness status
 harness sync
 ```
@@ -46,7 +48,7 @@ harness sync
 
 ```sh
 git config core.hooksPath .githooks
-python3 -m unittest discover -s tests
+python tests/run.py
 ```
 
 커밋 훅은 메시지의 대시 남발과 괄호 풀이를 막는다. CI는 Ubuntu와 Windows에서 테스트를 돌리고 PR 글도 검사한다.
@@ -57,7 +59,7 @@ python3 -m unittest discover -s tests
 |---|---|---|
 | 0 | 설계 | 완료 |
 | 1 | 골격 | 리뷰 중 |
-| 2 | 위임 | 예정 |
+| 2 | 위임 | 리뷰 중 |
 | 3 | 검증 | 예정 |
 | 4 | 위험도 판정 | 예정 |
 | 5 | 실행 전 검사 | 예정 |
