@@ -36,6 +36,7 @@
   `{{finding}}`
 - 구조가 바뀌거나 변경이 크면 `diagram`에 Mermaid 그림을 넣는다. 바뀐 뒤의 모습을 `flowchart LR`로 그리고, 새로 생긴 것에는 이름 앞에 `새`를 붙인다. 상자는 열 개를 넘기지 않는다.
 - `severity`는 `high`, `medium`, `low` 중 하나다. 실제로 잘못된 결과가 나오면 `high`다.
+- 맡은 일과 상관없이 전부터 있던 문제는 `low`로 적고 `summary`를 `전부터 있던 문제:`로 시작한다. 맡은 일 때문에 생기거나 드러난 문제는 여기에 들지 않는다. 구현이 상관없는 문제까지 고쳤으면 `medium`으로 적는다.
 - `area`는 `correctness`, `tests`, `security`, `rules` 중 하나다.
 
 {{context}}## 참고 문서

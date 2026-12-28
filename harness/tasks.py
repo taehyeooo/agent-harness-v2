@@ -148,6 +148,22 @@ def busy(task):
     return task["status"] in ACTIVE or (task["status"] == "blocked" and any(r["state"] in LIVE for r in task["runs"]))
 
 
+def waits_for_merge(task):
+    """올린 PR이 아직 main에 없어, 같은 파일을 새로 맡기면 예전 코드에서 시작하는 작업."""
+    return task["kind"] == "change" and bool(task["pr"]) and task["status"] in ("passed", "blocked")
+
+
+def check_merged(store, slug, task):
+    """처음 시작할 때만 본다. 하던 작업까지 막으면 서로 기다리다 둘 다 멈출 수 있다."""
+    for _, t in all_tasks(store, slug):
+        if t["id"] != task["id"] and waits_for_merge(t):
+            for a in task["owned_paths"]:
+                for b in t["owned_paths"]:
+                    if overlaps(a, b):
+                        raise Refused(f"{t['id']}가 같은 파일을 고친 PR #{t['pr']}의 병합을 기다리고 있습니다: {a}, {b}\n"
+                                      f"병합하고 harness task done {slug} {t['id']}로 마무리한 뒤 시작하세요.")
+
+
 def check_room(store, slug, task):
     active = [(s, t) for s, t in all_tasks(store) if busy(t) and (s, t["id"]) != (slug, task["id"])]
     if len(active) >= MAX_ACTIVE:
@@ -165,6 +181,8 @@ def move(store, slug, task, status, event):
         raise Refused(f"{task['id']}는 {task['status']}에서 {status}로 바꿀 수 없습니다.")
     if status in ACTIVE and task["status"] not in ACTIVE:
         check_room(store, slug, task)
+        if task["status"] == "todo":
+            check_merged(store, slug, task)
     task["status"] = status
     if status in CLOSED:
         task["blocked_by"] = task["request"] = None

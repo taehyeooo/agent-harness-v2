@@ -82,6 +82,54 @@ class VerifyAgentTest(VerifyCase):
         self.assertIsNotNone(self.task()["request"])
 
 
+class WaitForMergeTest(VerifyCase):
+    def test_same_files_wait_until_the_pull_request_is_merged(self):
+        self.round()
+        self.assertEqual(self.task()["status"], "passed")
+        self.add(owned_paths=["src/order/pay.ts"])
+        self.add(owned_paths=["docs/"])
+        with self.assertRaisesRegex(Refused, "PR #12의 병합"):
+            self.start("T2")
+        self.assertEqual((self.task("T2")["status"], self.task("T2")["runs"]), ("todo", []))
+        self.start("T3")  # 겹치지 않으면 기다리지 않는다
+        with self.info(state="MERGED", mergedAt="2027-01-05T00:00:00Z"):
+            tasks.done(self.store, "sample", "T1", self.runner)
+        self.start("T2")
+        self.assertEqual(self.task("T2")["status"], "running")
+
+    def test_blocked_pull_request_also_holds_its_files(self):
+        self.round()
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        self.assertEqual(self.task()["status"], "blocked")
+        self.add()
+        with self.assertRaisesRegex(Refused, "PR #12의 병합"):
+            self.start("T2")
+
+    def test_started_task_is_not_stopped_by_a_waiting_one(self):
+        """이 규칙이 없던 때 함께 시작한 작업. 서로 기다리다 둘 다 멈추면 안 된다."""
+        self.add(owned_paths=["docs/"])
+        self.start("T2")
+        self.round()
+        with tasks.edit(self.store, "sample", "T2", "예전 기록") as t:
+            t["owned_paths"] = ["src/order/"]
+        did = decisions.ask(self.store, "sample", QUESTION, "T2", self.runner)
+        decisions.answer(self.store, "sample", did, "1", "resume", self.runner)
+        self.assertEqual(self.task("T2")["status"], "running")
+
+    def test_waiting_task_leaves_room_for_others(self):
+        self.round()
+        for n in range(tasks.MAX_ACTIVE):
+            self.start(self.add(owned_paths=[f"p{n}/"]))
+
+    def test_old_problem_does_not_fail_the_review(self):
+        self.round(findings=[{**FINDING, "severity": "low", "summary": "전부터 있던 문제: 중복"}])
+        self.assertEqual(self.task()["status"], "passed")
+
+    def test_fix_request_leaves_old_problems_alone(self):
+        self.round(findings=[FINDING, {**FINDING, "severity": "low", "summary": "전부터 있던 문제: 중복"}])
+        self.assertIn("`전부터 있던 문제:`로 시작하는 지적은", tasks.request_text(self.store, "sample", self.task()))
+
+
 FINDING = {"severity": "high", "area": "correctness", "location": "a.ts:1", "summary": "중복", "scenario": "두 번 누름"}
 
 
