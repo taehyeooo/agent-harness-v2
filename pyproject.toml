@@ -17,7 +17,7 @@ harness = "harness.cli:main"
 packages = ["harness", "harness.runners"]
 
 [tool.setuptools.package-data]
-harness = ["templates/*.md"]
+harness = ["templates/*.md", "risk.json"]
 
 [tool.setuptools.dynamic]
 version = {attr = "harness.__version__"}

@@ -1,5 +1,6 @@
 """프로젝트 등록과 조회."""
 import re
+from pathlib import PurePosixPath
 
 from harness.store import HarnessError, Refused, SCHEMA
 
@@ -15,7 +16,16 @@ def rel(slug):
     return f"projects/{slug}/project.json"
 
 
+def clean_path(text):
+    p = PurePosixPath(text)
+    if p.is_absolute() or ".." in p.parts or re.search(r"[\\*?:]", text):
+        raise HarnessError(f"경로는 레포 안의 폴더나 파일로 적습니다: {text}")
+    return p.as_posix() + ("/" if text.endswith("/") else "")
+
+
 def _check(fields):
+    if "sensitive_paths" in fields:
+        fields["sensitive_paths"] = [clean_path(p) for p in fields["sensitive_paths"]]
     if not REPO.fullmatch(fields.get("repo", "o/r")):
         raise HarnessError("레포는 owner/name 모양으로 적습니다.")
 

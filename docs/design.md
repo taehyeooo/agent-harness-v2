@@ -71,13 +71,13 @@ harness/
   verify.py       검증 워커 시작, review.json 검사, 판정
   github.py       PR 조회
   risk.py         바뀐 파일로 점수 계산
+  risk.json       파일 종류와 점수
   guard.py        실행 전 검사
   runners/
     base.py       실행기 약속
     orca.py       Orca 실행기
     fake.py       테스트용 실행기
   templates/      구현, 보고서, 검증, 수정 지시문
-config/risk.json  점수 기본값
 tests/
 ```
 
@@ -197,13 +197,14 @@ projects/<slug>/
   "head": "<판정한 커밋 40자리>",
   "risk": {"score": 60, "grade": "orange", "reasons": [[60, "민감한 코드: src/payment/pay.ts"]]},
   "review": {"grade": "red", "file": "reviews/T1-run-2.json", "run": "run-2"},
+  "outside": [],
   "actions_grade": null,
   "accepted_skips": [],
   "at": "2027-01-05T11:00:00+09:00"
 }
 ```
 
-`cause`는 최종 등급을 만든 이유다. `review`면 검증 실패, `risk`면 위험 점수만 높은 것이다.
+`cause`는 최종 등급을 만든 이유다. `review`는 검증 지적, `risk`는 위험 점수, `outside`는 맡은 경로 밖 수정, `actions`는 서비스 레포 Actions다.
 
 ### 결정 decisions/D1.json
 
@@ -449,7 +450,16 @@ projects/<slug>/
 | 바뀐 파일 15개 초과 | 10 |
 | 테스트를 10줄 넘게 지움 | 15 |
 
-70점 이상은 🔴, 25점 이상은 🟠, 그 아래는 🟢이다. 처음 값은 v1에서 온 경험값이고 4단계에서 실제 PR로 다시 맞춘다.
+70점 이상은 🔴, 25점 이상은 🟠, 그 아래는 🟢이다. 처음 값은 v1에서 온 경험값이다. 4단계에서 레포 5개의 병합된 PR 60개로 재 보니 🔴 28개, 🟠 28개, 🟢 4개였다. 🔴의 3분의 2쯤은 판정 장치와 에이전트 규칙이고, 나머지는 거의 민감한 코드에 크기 점수가 더해진 것이다. 값은 그대로 두고 관찰 기간에 다시 본다.
+
+파일 종류를 고르는 순서
+1. 판정 장치, 에이전트 규칙, 비밀값 파일, 프로젝트가 정한 민감 경로
+2. 설정과 의존성
+3. 테스트와 실행되지 않는 문서
+4. 경로에 `auth`, `payment` 같은 낱말이 있으면 민감한 코드. `author`처럼 낱말이 다르면 아니다
+5. 나머지는 일반 코드
+
+이름을 바꾼 파일은 예전 이름과 새 이름을 모두 본다. 테스트를 테스트가 아닌 이름으로 바꾸면 테스트를 지운 것으로 본다. 테스트 폴더 안에서 바꿔도 같다. 잠금 파일의 줄 수는 세지 않는다.
 
 최종 판정은 아래 중 가장 나쁜 것이다.
 - 위험 점수 등급
@@ -459,9 +469,10 @@ projects/<slug>/
 
 지키는 규칙
 - 점수를 넣는 인수가 없다. 구현 워커의 PR 본문이나 보고에 적힌 점수는 읽지 않는다.
-- 점수와 경계값은 하네스의 `config/risk.json`에서 읽는다. 서비스 레포는 상태 폴더 `project.json`의 `sensitive_paths`로 민감 경로를 더할 수만 있다.
-- 에이전트 규칙 파일 목록은 PR이 아니라 기준 브랜치에서 읽는다. PR이 자기 채점 기준을 바꿀 수 없다.
-- 판정에 head 커밋을 함께 적는다. 지금 PR head와 다르면 읽는 순간 무효로 본다.
+- 파일 종류, 점수, 경계값은 하네스의 `harness/risk.json`에서 읽는다. PR이 자기 채점 기준을 바꿀 수 없다. 서비스 레포는 상태 폴더 `project.json`의 `sensitive_paths`로 민감 경로를 더할 수만 있다.
+- 서비스 레포 Actions의 등급은 `risk:low`, `risk:medium`, `risk:high` 라벨로 읽는다. 모르는 등급은 🔴으로 본다.
+- 바뀐 파일이 3000개 이상이면 GitHub이 다 알려 주지 않으므로 판정하지 않는다.
+- 판정에 head 커밋을 함께 적는다. 지금 PR head와 다르면 무효다. `verify show`, `risk`, `task done`이 GitHub에서 지금 head를 읽어 비교한다.
 - 🔴이어도 이유가 위험 점수뿐이면 검증 실패로 세지 않는다. 사용자가 보고 정한다.
 
 ## 10. 실행 전 검사

@@ -2,7 +2,7 @@
 
 AI 코딩 에이전트 여러 개가 계획, 구현, 검증을 나눠 맡고 사람은 결정만 하도록 돕는 하네스다.
 
-지금은 만드는 중이다. 작업을 워커에게 맡기고 다른 세션으로 검증하는 데까지 있다. 위험도 판정은 아직 없다.
+지금은 만드는 중이다. 작업을 워커에게 맡기고, 다른 세션으로 검증하고, 위험도를 매기는 데까지 있다. 실행 전 검사는 아직 없다.
 
 ## 왜 만드나
 
@@ -41,6 +41,7 @@ harness task start sample T1
 harness task finish sample T1 --pr 12
 harness verify start sample T1
 harness verify record sample T1
+harness risk sample T1
 harness status
 harness sync
 ```
@@ -64,7 +65,7 @@ python tests/run.py
 | 1 | 골격 | 리뷰 중 |
 | 2 | 위임 | 리뷰 중 |
 | 3 | 검증 | 리뷰 중 |
-| 4 | 위험도 판정 | 예정 |
+| 4 | 위험도 판정 | 리뷰 중 |
 | 5 | 실행 전 검사 | 예정 |
 | 6 | 배우기와 보고 | 예정 |
 | 7 | 연습 프로젝트 | 예정 |

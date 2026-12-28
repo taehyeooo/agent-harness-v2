@@ -70,13 +70,6 @@ def _rows(data, key, keys, prefix):
     return rows
 
 
-def clean_path(text):
-    p = PurePosixPath(text)
-    if p.is_absolute() or ".." in p.parts or re.search(r"[\\*?\[\]:]", text):
-        raise HarnessError(f"맡은 경로는 레포 안의 폴더나 파일로 적습니다: {text}")
-    return p.as_posix() + ("/" if text.endswith("/") else "")
-
-
 def build(data, project):
     if not isinstance(data, dict):
         raise HarnessError("작업 파일은 JSON 객체여야 합니다.")
@@ -111,7 +104,7 @@ def build(data, project):
     return {
         "schema": SCHEMA, "id": None, "title": data["title"].strip(), "kind": kind, "status": "todo",
         "goal": data["goal"].strip(), "constraints": _texts(data, "constraints"),
-        "owned_paths": [clean_path(p) for p in _texts(data, "owned_paths", need=kind == "change")],
+        "owned_paths": [projects.clean_path(p) for p in _texts(data, "owned_paths", need=kind == "change")],
         "measures": measures, "references": _texts(data, "references"), "scenarios": scenarios,
         "no_scenario_reason": reason or None, "agent": agent, "branch": branch, "runs": [], "request": None, "pr": None, "head": None,
         "report_file": None, "fix_rounds": 0, "extra_rounds": 0, "rejected": [], "blocked_by": None, "verdict": None, "history": [],

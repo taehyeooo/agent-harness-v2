@@ -11,6 +11,8 @@ from tests.test_tasks import QUESTION, TaskCase
 
 
 class VerifyCase(TaskCase):
+    files = [{"filename": "src/order/a.md", "additions": 1, "deletions": 0}]
+
     def setUp(self):
         super().setUp()
         self.add()
@@ -40,7 +42,7 @@ class VerifyCase(TaskCase):
         self.runner.set_status(w["handle"], "finished")
 
     def record(self, tid="T1", info=None):
-        with self.info(tid, **(info or {})):
+        with self.info(tid, **(info or {})), mock.patch.object(github, "pull_files", return_value=self.files):
             return verify.record(self.store, "sample", tid, self.runner)
 
     def round(self, **kw):
@@ -215,7 +217,7 @@ class VerifyRecordTest(VerifyCase):
             self.runner.set_status(self.worker()["handle"], status)
             with self.subTest(status), self.assertRaises(Refused):
                 self.record()
-        with self.info(), mock.patch.object(github, "pull_files", return_value=[], create=True):
+        with self.info(), mock.patch.object(github, "pull_files", return_value=self.files):
             verify.record(self.store, "sample", "T1", self.runner, gone=True)
 
     def test_strange_types_are_format_errors(self):

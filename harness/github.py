@@ -24,3 +24,14 @@ def gh(*args):
 
 def pull_request(repo, number):
     return json.loads(gh("pr", "view", str(number), "-R", repo, "--json", PR_FIELDS))
+
+
+def pull_files(repo, number):
+    """바뀐 파일 전부. GitHub은 3000개까지만 알려 주므로 그만큼이면 판정하지 않는다."""
+    files = []
+    for page in range(1, 31):
+        rows = json.loads(gh("api", f"repos/{repo}/pulls/{number}/files?per_page=100&page={page}"))
+        files += rows
+        if len(rows) < 100:
+            return files
+    raise HarnessError("바뀐 파일이 너무 많아 위험도를 계산할 수 없습니다. PR을 나누세요.")
