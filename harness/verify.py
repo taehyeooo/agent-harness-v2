@@ -15,6 +15,7 @@ EXAMPLE = {"result": "pass, fail, skip 중 하나", "evidence": "실행한 것�
            "intent": "이 작업이 하려는 일 두세 문장", "architecture": "구조가 어떻게 바뀌는지"}
 
 
+OLD = "전부터 있던 문제:"  # 맡은 일과 상관없는 지적의 시작 글
 FINDING = {"severity": "high", "area": "correctness", "location": "파일:줄", "summary": "무엇이 문제인지",
            "scenario": "어떤 상황에서 어떻게 잘못되는지"}
 SAMPLE_TEXTS = ("", *EXAMPLE.values(), *(FINDING[k] for k in ("location", "summary", "scenario")))
@@ -107,6 +108,8 @@ def check(data, task, run):
         if (not isinstance(f, dict) or f.get("severity") not in list(SEVERITIES) or f.get("area") not in AREAS
                 or not all(_text(f.get(k)) for k in ("location", "summary", "scenario"))):
             raise HarnessError(f"findings {n}번째 항목의 형식이 잘못됐습니다.")
+        if f["summary"].strip().startswith(OLD) and f["severity"] != "low":
+            raise HarnessError(f"findings {n}번째: 전부터 있던 문제는 low로 적습니다. 이번 작업 때문에 생겼으면 '{OLD}'를 빼세요.")
     return data
 
 

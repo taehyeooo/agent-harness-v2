@@ -124,6 +124,7 @@ class AddTest(TaskCase):
     def test_brief_says_what_is_out_of_scope(self):
         self.add()
         text = self.ok("task", "brief", "sample", "T1")
+        self.assertIn("맡은 일 때문에 생기거나 드러나는 문제는 맡은 경로 안에서 함께 고치고", text)
         self.assertIn("전부터 있던 문제는 고치지 않고", text)
         self.assertIn("다른 PR의 브랜치 위에 쌓지 않는다", text)
 

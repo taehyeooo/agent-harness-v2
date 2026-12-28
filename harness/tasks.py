@@ -148,20 +148,22 @@ def busy(task):
     return task["status"] in ACTIVE or (task["status"] == "blocked" and any(r["state"] in LIVE for r in task["runs"]))
 
 
-def waits_for_merge(task):
-    """올린 PR이 아직 main에 없어, 같은 파일을 새로 맡기면 예전 코드에서 시작하는 작업."""
-    return task["kind"] == "change" and bool(task["pr"]) and task["status"] in ("passed", "blocked")
-
-
 def check_merged(store, slug, task):
-    """처음 시작할 때만 본다. 하던 작업까지 막으면 서로 기다리다 둘 다 멈출 수 있다."""
+    """앞 작업의 코드가 아직 기준 브랜치에 없으면 새로 시작하지 않는다. 막힌 작업은 PR 번호를 적기 전일 수도 있다.
+    처음 시작할 때만 본다. 하던 작업까지 막으면 서로 기다리다 둘 다 멈출 수 있다."""
+    if task["kind"] != "change":
+        return
     for _, t in all_tasks(store, slug):
-        if t["id"] != task["id"] and waits_for_merge(t):
-            for a in task["owned_paths"]:
-                for b in t["owned_paths"]:
-                    if overlaps(a, b):
-                        raise Refused(f"{t['id']}가 같은 파일을 고친 PR #{t['pr']}의 병합을 기다리고 있습니다: {a}, {b}\n"
-                                      f"병합하고 harness task done {slug} {t['id']}로 마무리한 뒤 시작하세요.")
+        if t["id"] == task["id"] or t["kind"] != "change" or t["status"] not in ("passed", "blocked"):
+            continue
+        for a in task["owned_paths"]:
+            for b in t["owned_paths"]:
+                if overlaps(a, b):
+                    pr = f" PR #{t['pr']}" if t["pr"] else ""
+                    todo = (f"{t['id']}가 결정을 기다리고 있습니다. 답해서 끝내거나" if t["status"] == "blocked" else
+                            f"병합하고 harness task done {slug} {t['id']}로 마무리한 뒤 시작하세요. 병합하지 않을 거면")
+                    raise Refused(f"{t['id']}{pr}가 같은 파일을 고쳤고 아직 병합되지 않았습니다: {a}, {b}\n"
+                                  f"{todo} harness task cancel {slug} {t['id']}로 그만두세요.")
 
 
 def check_room(store, slug, task):
