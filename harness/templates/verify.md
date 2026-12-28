@@ -34,6 +34,7 @@
 - `result`는 `pass`, `fail`, `skip` 중 하나다. `evidence`에는 실행한 것과 나온 결과를 적는다.
 - `findings`가 없으면 빈 목록으로 둔다. 있으면 한 항목은 이렇게 적는다.
   `{{finding}}`
+- 구조가 바뀌거나 변경이 크면 `diagram`에 Mermaid 그림을 넣는다. 바뀐 뒤의 모습을 `flowchart LR`로 그리고, 새로 생긴 것에는 이름 앞에 `새`를 붙인다. 상자는 열 개를 넘기지 않는다.
 - `severity`는 `high`, `medium`, `low` 중 하나다. 실제로 잘못된 결과가 나오면 `high`다.
 - `area`는 `correctness`, `tests`, `security`, `rules` 중 하나다.
 

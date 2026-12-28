@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from harness import brief, config, decisions, github, guard_hook, projects
+from harness import brief, config, decisions, github, guard_hook, learn, projects
 from harness.store import HarnessError, Refused, SCHEMA, run_git
 
 MAX_ACTIVE = 5
@@ -239,7 +239,7 @@ def find_run(task, run_id):
 
 def new_run(task, role, runner, agent, head=None):
     run = {"id": f"run-{len(task['runs']) + 1}", "role": role, "state": "starting", "machine": config.machine(),
-           "runner": runner.name, "agent": agent, "head": head}
+           "runner": runner.name, "agent": agent, "head": head, "started_at": now()}
     task["runs"].append(run)
     return run
 
@@ -410,7 +410,8 @@ def start(store, slug, tid, runner, replace=False, gone=False):
     def folder():
         return branch_folder(repo, task["branch"]) or runner.prepare(
             repo, f"{slug}-{tid.lower()}", task["branch"], base_ref(repo, project["base_branch"]))
-    text = brief.implement(project, task, decisions.settled(store, slug, tid), continued=len(task["runs"]) > 1)
+    text = brief.implement(project, task, decisions.settled(store, slug, tid), continued=len(task["runs"]) > 1,
+                           rules=learn.approved(store, slug))
     if failed(task) or (task["request"] and task["request"]["kind"] == "fix"):
         text += "\n" + fix_text(store, slug, task)
     launch(store, slug, task, run, runner, text, folder)

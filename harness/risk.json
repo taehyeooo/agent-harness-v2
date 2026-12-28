@@ -4,7 +4,7 @@
   "kinds": [
     {"name": "판정 장치", "score": 100, "match": ["/.github/workflows/", "/.github/actions/", "CODEOWNERS", "/.githooks/", "/.husky/",
       "/harness/templates/", "harness/risk.json", "harness/risk.py", "harness/guard.py", "harness/guard_hook.py", "harness/shell.py", "harness/verify.py",
-      "harness/github.py", "harness/tasks.py", "harness/decisions.py", "harness/brief.py", "harness/projects.py", "/harness/runners/"]},
+      "harness/github.py", "harness/tasks.py", "harness/decisions.py", "harness/brief.py", "harness/projects.py", "harness/learn.py", "/harness/runners/"]},
     {"name": "에이전트 규칙", "score": 70, "match": ["CLAUDE.md", "CLAUDE.local.md", "AGENT.md", "QWEN.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "SKILL.md", ".claude/", ".codex/",
       ".agents/", ".cursor/", ".cursorrules", ".windsurfrules", ".mcp.json", ".github/copilot-instructions.md", "/.github/instructions/", "/.github/prompts/", "/.github/agents/",
       "/.github/chatmodes/", ".windsurf/", ".clinerules", ".clinerules/", ".roo/", ".kiro/", ".gemini/", ".opencode/", ".junie/", ".claude-plugin/", "hooks.json",

@@ -22,15 +22,22 @@ def gh(*args):
     return r.stdout
 
 
+def read_json(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise HarnessError("GitHub의 답을 읽지 못했습니다.") from None
+
+
 def pull_request(repo, number):
-    return json.loads(gh("pr", "view", str(number), "-R", repo, "--json", PR_FIELDS))
+    return read_json(gh("pr", "view", str(number), "-R", repo, "--json", PR_FIELDS))
 
 
 def pull_files(repo, number):
     """바뀐 파일 전부. GitHub은 3000개까지만 알려 주므로 그만큼이면 판정하지 않는다."""
     files = []
     for page in range(1, 31):
-        rows = json.loads(gh("api", f"repos/{repo}/pulls/{number}/files?per_page=100&page={page}"))
+        rows = read_json(gh("api", f"repos/{repo}/pulls/{number}/files?per_page=100&page={page}"))
         files += rows
         if len(rows) < 100:
             return files

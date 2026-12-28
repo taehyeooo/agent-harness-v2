@@ -73,10 +73,18 @@ def create(store, slug, tx, data, tid):
     return did
 
 
+NUMBERED = re.compile(r"([1-9]\d*)(?:\ufe0f?\u20e3|번|[.):](?!\d))?")  # 1, 1️⃣, 1번, 1), 1.
+AGREE = re.compile(r"(으?로)?\s*(할게요?|하자|해\s?줘요?|해\s?주세요|가자|갈게요?|진행해?\s?(줘|주세요)?|부탁(해요?|드려요|합니다|드립니다)|선택|좋아요?)?\s*[.!]*")
+
+
 def picked(d, text):
-    """답이 선택지 번호면 그 선택지."""
-    text = text.strip()
-    return d["options"][int(text) - 1] if re.fullmatch(r"[1-4]", text) and int(text) <= len(d["options"]) else None
+    """답이 가리키는 선택지. 번호, 번호와 이름, 이름만 쓴 답을 읽는다. 확실하지 않으면 없다고 본다."""
+    text = " ".join(text.split())
+    m = NUMBERED.match(text)
+    options = d["options"] if not m else [d["options"][int(m[1]) - 1]] if int(m[1]) <= len(d["options"]) else []
+    rest = text[m.end():].strip() if m else text
+    found = [o for o in options if (m and AGREE.fullmatch(rest)) or (rest.startswith(o["title"]) and AGREE.fullmatch(rest[len(o["title"]):].strip()))]
+    return found[0] if len(found) == 1 else None
 
 
 def text_of(d):
@@ -134,11 +142,13 @@ def answer(store, slug, did, text, effect, runner):
             raise Refused(f"없는 결정입니다: {did}")
         if d["answer"] is not None:
             raise Refused(f"이미 답한 결정입니다: {did}")
+        if not effect and not picked(d, text) and NUMBERED.match(text.strip()):
+            raise HarnessError("몇 번을 골랐는지 확실하지 않아 기록하지 않았습니다. 번호만 적거나 --effect를 함께 적으세요.")
         effect = effect or (picked(d, text) or {}).get("effect", "resume")
         if d["task"]:
             task = tasks._require(tx.read(tasks.rel(slug, d["task"])), d["task"])
             check_effect(task, effect)
-            if effect == "dismiss":
+            if effect == "dismiss":  # 틀린 지적을 규칙으로 배우지 않게 한다
                 d["dismissed"] = task["verdict"]["review"]["file"]
         d.update(answer=text.strip(), effect=effect, answered_at=tasks.now())
         tx.write(rel(slug, did), d)

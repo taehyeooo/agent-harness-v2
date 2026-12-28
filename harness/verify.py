@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from harness import brief, config, decisions, github, projects, risk, tasks
+from harness import brief, config, decisions, github, learn, projects, risk, tasks
 from harness.risk import MARKS, worst
 from harness.store import HarnessError, Refused, SCHEMA, read_json, run_git
 
@@ -20,7 +20,7 @@ FINDING = {"severity": "high", "area": "correctness", "location": "파일:줄", 
 SAMPLE_TEXTS = ("", *EXAMPLE.values(), *(FINDING[k] for k in ("location", "summary", "scenario")))
 
 
-def instructions(task, run, settled):
+def instructions(task, run, settled, rules):
     example = {"schema": SCHEMA, "task": task["id"], "run": run["id"], "head": run["head"],
                "intent": EXAMPLE["intent"], "architecture": EXAMPLE["architecture"],
                "checks": [{"id": i["id"], "result": EXAMPLE["result"], "evidence": EXAMPLE["evidence"]}
@@ -31,7 +31,7 @@ def instructions(task, run, settled):
                       constraints=brief.bullets(task["constraints"]),
                       paths=", ".join(f"`{p}`" for p in task["owned_paths"]) or "없음",
                       measures=brief.measures(task), scenarios=brief.scenarios(task),
-                      context=brief.context(settled, False), references=brief.bullets(task["references"]),
+                      context=brief.context(settled, False, rules), references=brief.bullets(task["references"]),
                       example=json.dumps(example, ensure_ascii=False, indent=2),
                       finding=json.dumps(FINDING, ensure_ascii=False), common=brief.template(brief.COMMON))
 
@@ -75,7 +75,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     extra = {}
     if task["report_file"]:
         extra["report.md"] = store.read(f"projects/{slug}/{task['report_file']}")["text"]
-    tasks.launch(store, slug, task, run, runner, instructions(task, run, decisions.settled(store, slug, tid)), folder, extra)
+    tasks.launch(store, slug, task, run, runner, instructions(task, run, decisions.settled(store, slug, tid), learn.approved(store, slug)), folder, extra)
     return run["id"]
 
 
@@ -98,6 +98,10 @@ def check(data, task, run):
     for c in checks:
         if c.get("result") not in RESULTS or not _text(c.get("evidence")):
             raise HarnessError(f"{c['id']}의 result나 evidence가 잘못됐습니다.")
+    diagram = data.get("diagram")
+    if diagram is not None and not (isinstance(diagram, str) and "```" not in diagram
+                                    and diagram.strip().startswith(("flowchart", "graph", "sequenceDiagram", "stateDiagram", "erDiagram"))):
+        raise HarnessError("diagram은 flowchart 같은 Mermaid 그림이어야 합니다.")
     if not isinstance(data.get("findings"), list):
         raise HarnessError("findings는 목록이어야 합니다.")
     for n, f in enumerate(data["findings"], 1):
@@ -148,7 +152,7 @@ def record(store, slug, tid, runner, gone=False):
         tasks.find_run(task, run["id"])["state"] = "finished"
         file = f"reviews/{tid}-{run['id']}.json"
         tx.write(f"projects/{slug}/{file}", {k: review[k] for k in ("schema", "task", "run", "head", "intent",
-                                                                    "architecture", "checks", "findings")})
+                                                                    "architecture", "checks", "findings", "diagram") if k in review})
         judge(store, slug, tx, task, review, file, found)
         tx.write(tasks.rel(slug, tid), task)
     return task, tasks.clean_up(store, slug, task, runner, role="verify")
@@ -190,18 +194,23 @@ def judge(store, slug, tx, task, review, file, found):
 
 
 def freshness(project, task):
-    """(판정이 무효인지, 알려 줄 말). 확인하지 못하면 무효 여부는 None이다."""
-    if not task["pr"] or not task["verdict"] or task["status"] in tasks.CLOSED:
-        return False, None
+    """(판정이 무효인지, 알려 줄 말, PR이 이미 끝났는지). 확인하지 못하면 무효 여부는 None이다."""
+    if not task["pr"] or task["status"] in tasks.CLOSED:
+        return False, None, False
     try:
-        head = github.pull_request(project["repo"], task["pr"])["headRefOid"]
+        info = github.pull_request(project["repo"], task["pr"])
     except HarnessError:
-        return None, "지금 PR의 커밋을 확인하지 못했습니다. 판정이 아직 맞는지 모릅니다."
-    if head != task["verdict"]["head"]:
+        return None, "지금 PR의 커밋을 확인하지 못했습니다. 판정이 아직 맞는지 모릅니다.", False
+    stale = bool(task["verdict"]) and info["headRefOid"] != task["verdict"]["head"]
+    if info["state"] == "MERGED":
+        return stale, f"PR이 병합됐습니다. 마무리하려면 harness task done {project['slug']} {task['id']}", True
+    if info["state"] == "CLOSED":
+        return stale, f"PR이 병합 없이 닫혔습니다. 다시 열거나, 그만두려면 harness task cancel {project['slug']} {task['id']}", True
+    if stale:
         command = {"passed": "harness task done", "verifying": "harness verify start"}.get(task["status"])
         do = f"다시 검증하려면 {command} {project['slug']} {task['id']}" if command else "다음 할 일은 harness status에서 봅니다."
-        return True, f"⚠️  판정 뒤 커밋이 바뀌어 이 판정은 무효입니다. {do}"
-    return False, None
+        return True, f"⚠️  판정 뒤 커밋이 바뀌어 이 판정은 무효입니다. {do}", False
+    return False, None, False
 
 
 def summary(v):
@@ -224,6 +233,18 @@ def stop_for_user(store, slug, tx, task, question):
     task["blocked_by"] = {"decision": did, "from": before}
 
 
+def big(verdict):
+    """그림으로 보여 줄 만큼 큰 변경인지. 위험도가 크기 점수를 매긴 것과 같은 기준을 쓴다."""
+    texts = [why for _, why in (verdict["risk"] or {"reasons": []})["reasons"]]
+    return any(t.startswith(("바뀐 줄", "바뀐 파일")) for t in texts)
+
+
+def picture(review, verdict):
+    if review.get("diagram"):
+        return f"```mermaid\n{review['diagram']}\n```"
+    return "큰 변경인데 그림이 없습니다. 구조 설명을 보세요." if big(verdict) else None
+
+
 def show(store, slug, tid):
     """검증 결과를 사람이 읽게 쓴다."""
     task = tasks.get(store, slug, tid)
@@ -231,14 +252,14 @@ def show(store, slug, tid):
     if not v:
         raise Refused(f"{tid}에는 판정이 없습니다.")
     review = store.read(f"projects/{slug}/{v['review']['file']}")
-    parts = [f"## {MARKS[v['grade']]} {tid} {task['title']}", f"### 의도\n{review['intent']}", f"### 구조\n{review['architecture']}",
+    parts = [f"## {MARKS[v['grade']]} {tid} {task['title']}", f"### 의도\n{review['intent']}", f"### 구조\n{review['architecture']}", picture(review, v),
              "### 확인한 것\n" + brief.table(("번호", "결과", "근거"), [(c["id"], c["result"], c["evidence"]) for c in review["checks"]])]
     if review["findings"]:
         parts.append("### 지적\n" + brief.findings(review["findings"]))
     if v["risk"]:
         parts.append("### 위험도\n" + risk.text(v))
     parts.append(f"수정 {task['fix_rounds']}번 · 판정한 커밋 {(v['head'] or '없음')[:7]}")
-    return "\n\n".join(parts)
+    return "\n\n".join(filter(None, parts))
 
 
 def problems_text(store, slug, task):

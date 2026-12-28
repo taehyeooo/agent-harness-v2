@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from harness import __version__, brief, config, decisions, doctor, guard_hook, projects, runners, risk, tasks, verify
+from harness import __version__, brief, checks, config, decisions, doctor, guard_hook, learn, projects, report, runners, risk, tasks, verify
 from harness.store import HarnessError, Refused, Store
 
 MARKS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌"}
@@ -116,7 +116,8 @@ def cmd_task_add(a):
 
 def cmd_task_brief(a):
     store = config.open_store()
-    print(brief.implement(projects.get(store, a.slug), tasks.get(store, a.slug, a.id)))
+    print(brief.implement(projects.get(store, a.slug), tasks.get(store, a.slug, a.id), decisions.settled(store, a.slug, a.id),
+                          rules=learn.approved(store, a.slug)))
 
 
 def cmd_task_start(a):
@@ -183,7 +184,7 @@ def cmd_risk(a):
     if not task["pr"]:
         raise Refused("PR이 있는 작업만 위험도를 계산합니다.")
     found = risk.judge(project, task, *risk.look(project, task))
-    stale, note = verify.freshness(project, task)
+    stale, note, _ = verify.freshness(project, task)
     if a.json:
         return print_json({**found, "verdict_stale": stale})
     print(risk.text(found))
@@ -222,8 +223,61 @@ def cmd_guard_stats(a):
 
 
 def cmd_decision_ask(a):
-    did = decisions.ask(config.open_store(), a.slug, read_input(a.file), a.task, get_runner() if a.task else None)
-    print(f"결정 요청을 만들었습니다: {did}")
+    store = config.open_store()
+    did = decisions.ask(store, a.slug, read_input(a.file), a.task, get_runner() if a.task else None)
+    print(report.decision(decisions.get(store, a.slug, did)))
+    print(f"\n{did}의 답을 기다립니다. 기록은 harness decision answer {a.slug} {did} --answer <답>")
+
+
+def cmd_decision_show(a):
+    d = decisions.get(config.open_store(), a.slug, a.id)
+    if a.json:
+        return print_json(d)
+    print(report.decision(d))
+
+
+def cmd_learn_propose(a):
+    lid = learn.propose(config.open_store(), a.slug, read_input(a.file))
+    print(f"규칙 초안을 만들었습니다: {lid}\n사용자가 정하면 harness learn answer {a.slug} {lid} --answer approve")
+
+
+def cmd_learn_answer(a):
+    learn.answer(config.open_store(), a.slug, a.id, a.answer)
+    print(f"기록했습니다: {a.id}" + (". 이제부터 지시문에 들어갑니다." if a.answer == "approve" else ""))
+
+
+def cmd_learn_applied(a):
+    learn.applied(config.open_store(), a.slug, a.id, a.pr)
+    print(f"문서에 반영한 규칙으로 기록했습니다: {a.id}")
+
+
+def cmd_learn_list(a):
+    store = config.open_store()
+    projects.get(store, a.slug)
+    rows, new = learn.lessons(store, a.slug), learn.candidates(store, a.slug)
+    if a.json:
+        return print_json({"lessons": rows, "candidates": new})
+    for r in rows:
+        print(f"{r['id']}  {r['status']}  {r['rule']}")
+    for r in new:
+        print(f"초안 없음  {r['source']}  {r['task']}  {learn.CAUSES[r['cause']]}: {r['evidence']}")
+    if new:
+        print(f"다음: 규칙으로 남길 것이 있으면 harness learn propose {a.slug} --file <규칙.json>")
+    elif not rows:
+        print("배운 규칙이 없습니다.")
+
+
+def cmd_report(a):
+    print(report.project(config.open_store(), a.slug))
+
+
+def cmd_check_run(a):
+    rows = checks.run(config.open_store(), get_runner(), a.name)
+    if a.json:
+        print_json(rows)
+    else:
+        print("\n".join(r["text"] for r in rows) or "볼 것이 없습니다.")
+    return int(bool(rows))
 
 
 def cmd_decision_answer(a):
@@ -268,8 +322,8 @@ def next_step(store, slug, t):
 
 
 def worker_label(slug, t):
-    run = t["runs"][-1] if t["runs"] else None
-    if t["status"] not in tasks.ACTIVE or not run or run["state"] not in tasks.LIVE:
+    run = next((r for r in reversed(t["runs"]) if r["state"] in tasks.LIVE), None)  # 되돌려 보내면 마지막 실행이 아닐 수 있다
+    if t["status"] not in tasks.ACTIVE or not run:
         return ""
     if run["machine"] != config.machine():
         return f"워커: {run['machine']}에서 실행"
@@ -400,6 +454,30 @@ def build_parser():
     p = command(group, "list", cmd_decision_list, "기다리는 결정을 보여 준다", True)
     p.add_argument("slug", nargs="?", metavar="프로젝트")
     p.add_argument("--all", action="store_true", help="답한 것도 보여 준다")
+
+    p = command(group, "show", cmd_decision_show, "결정 요청 형식으로 보여 준다", True)
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("id", metavar="결정")
+
+    group = sub.add_parser("learn", help="지난 실수에서 규칙을 배운다").add_subparsers(dest="action", required=True, metavar="동작")
+    p = command(group, "propose", cmd_learn_propose, "규칙 초안을 만든다")
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("--file", required=True, metavar="규칙.json")
+    p = command(group, "answer", cmd_learn_answer, "사용자가 정한 것을 기록한다")
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("id", metavar="규칙")
+    p.add_argument("--answer", required=True, choices=learn.ANSWERS)
+    p = command(group, "applied", cmd_learn_applied, "레포 문서에 옮겨 적은 규칙으로 기록한다")
+    p.add_argument("slug", metavar="프로젝트")
+    p.add_argument("id", metavar="규칙")
+    p.add_argument("--pr", type=int, required=True, metavar="번호")
+    command(group, "list", cmd_learn_list, "규칙과 아직 초안이 없는 실패를 보여 준다", True).add_argument("slug", metavar="프로젝트")
+
+    command(sub, "report", cmd_report, "한 일, 테스트 결과, 남은 일, 정할 것을 보고한다").add_argument("slug", metavar="프로젝트")
+
+    group = sub.add_parser("check", help="예약 점검").add_subparsers(dest="action", required=True, metavar="동작")
+    p = command(group, "run", cmd_check_run, "사람이 봐야 할 것을 찾는다. 있으면 종료 코드가 1이다", True)
+    p.add_argument("name", nargs="?", choices=list(checks.CHECKS), help="하나만 할 때 이름. " + ", ".join(checks.CHECKS))
 
     p = command(sub, "status", cmd_status, "진행 상황과 다음 할 일을 보여 준다", True)
     p.add_argument("slug", nargs="?", metavar="이름")
