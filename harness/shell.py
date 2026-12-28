@@ -61,7 +61,7 @@ class Reader:
     def __init__(self, text, depth, i=0, inside=False, subshell=()):
         self.subshell = subshell
         self.text, self.depth, self.i, self.inside = text, depth, i, inside
-        self.parens = self.cases = 0
+        self.parens, self.cases = 0, []  # cases는 열린 case마다 시작할 때의 괄호 깊이
         self.out, self.cmd, self.word, self.bare, self.redirect = [], Command(level=depth), None, True, None
         self.heredocs = []
 
@@ -99,7 +99,10 @@ class Reader:
             self.cmd.subshell = self.subshell
             self.out.append(self.cmd)
             first = next((w for w in self.cmd.words if w not in KEYWORDS), "")
-            self.cases += (first == "case" and "in" in self.cmd.words) - (first == "esac" and self.cases > 0)
+            if first == "case" and "in" in self.cmd.words:
+                self.cases.append(self.parens)
+            elif first == "esac" and self.cases:
+                self.cases.pop()
         self.cmd = Command(level=self.depth)
 
     def inside_text(self, text):
@@ -227,9 +230,10 @@ class Reader:
                     return self.out
                 if c == "(":
                     self.subshell = (*self.subshell, next(SHELL_IDS))
-                elif c == ")" and self.parens:
+                    self.parens += 1
+                elif c == ")" and self.parens and self.cases[-1:] != [self.parens]:  # case x in a)의 괄호는 닫는 괄호가 아니다
                     self.subshell = self.subshell[:-1]
-                self.parens += (c == "(") - (c == ")" and self.parens > 0)
+                    self.parens -= 1
                 pipe = re.match(r"\|\||\|&?", t[self.i:self.i + 2])
                 self.cmd.after = bool(pipe) and pipe[0] != "||"
                 self.i += len(pipe[0]) if pipe else 1

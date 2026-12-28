@@ -401,7 +401,7 @@ class OtherRepoTest(unittest.TestCase):
             "gh api graphql -f query='mutation { approveDeployments(input: {}) { x } }'", "gh api -X POST repos/acme/site/deployments -f ref=main",
             "gh api repos/acme/site/releases -f tag_name=v1", "gh api -X POST repos/acme/site/actions/workflows/deploy.yml/dispatches -f ref=main",
             "gh api repos/acme/site/actions/workflows/ci.yml/dispatches -f 'inputs[environment]=production'",
-            "gh api repos/acme/site/dispatches -f event_type=deploy",
+            "gh api repos/acme/site/dispatches -f event_type=deploy", f"gh api -Xpost repos/acme/site/{approve} --input a.json", f"gh api -iX POST repos/acme/site/{approve}",
             'gh api -X POST "$BASE/actions/runs/12/pending_deployments" --input a.json', 'BASE=$(cat b); gh api -X POST "${BASE}/12/pending_deployments" -f state=approved',
             'gh api -X POST "$(gh api repos/acme/site/actions/runs/12 -q .url)/pending_deployments" --input a.json', 'gh api "$API/repos/acme/site/releases" -f tag_name=v1',
             'gh api -X POST "$REPO_API/actions/workflows/deploy.yml/dispatches" -f ref=main', "gh api -X POST repos/$R/releases -f tag_name=v1",
@@ -425,7 +425,7 @@ class OtherRepoTest(unittest.TestCase):
             "GH_REPO=acme/shop gh workflow run ci.yml", "env GH_REPO=acme/shop gh workflow run ci.yml", "export GH_REPO=acme/shop; gh workflow run ci.yml",
             "R=acme/shop; gh workflow run ci.yml -R $R", "bash -c 'gh workflow run ci.yml -R acme/shop'", "gh api -X PATCH repos/acme/shop/issues/1 -f state=closed",
             "gh api /repos/ACME/shop/issues/1 -X PATCH"])
-        self.check("deny", ["gh api -X PATCH repos/acme/shop/git/refs/heads/develop -f sha=a"])
+        self.check("deny", ["gh api -X PATCH repos/acme/shop/git/refs/heads/develop -f sha=a", "gh api -XPATCH repos/acme/shop/git/refs/heads/develop -f sha=a"])
         self.check("allow", [
             "gh workflow run ci.yml", "gh workflow run ci.yml -R acme/site", "gh workflow run ci.yml -R other/shop", "gh pr list -R acme/shop", "gh api repos/acme/shop/pulls",
             "gh api -X PATCH repos/acme/site/issues/1 -f state=closed", "gh api -X PATCH repos/acme/site/git/refs/heads/develop -f sha=a",
@@ -436,12 +436,17 @@ class OtherRepoTest(unittest.TestCase):
                            "gh api -X PATCH repos/{owner,x}/shop/issues/1", "gh api -X PATCH repositories/99/issues/1"])
         self.check("allow", ['gh pr list -R "$X"', "gh api repos/$R/pulls"])
 
+    def test_case_inside_parentheses_keeps_the_folder(self):
+        commands = ["(cd /state && case x in x) true;; esac; rm -rf projects)", "(cd /state && case x in x) echo a > a.json;; esac)", "cd /state; (cd /tmp; ls); rm a.json"]
+        self.check("deny", commands, closed=["/state"])
+
     def test_rules_of_the_folder_moved_into(self):
-        self.check("ask", ["cd /work/shop && ./go.sh", "cd /work/shop/api && gh workflow run ci.yml", "cd /work/shop && pay up", "(cd /work/shop && ./go.sh)", "(cd /work/shop && bash -c './go.sh')", "cd /work/shop && (npm test) && ./go.sh",
+        self.check("ask", ["cd /work/shop && ./go.sh", "cd /work/shop/api && gh workflow run ci.yml", "cd /work/shop && pay up", "(cd /work/shop && ./go.sh)", "(cd /work/shop; case x in a) ./go.sh;; esac)", "(cd /work/shop; case x in a) ls;; (b) ls;; esac; ./go.sh)",
+                           "(cd /work/shop; case x in a) (cd /manager; ls);; esac; ./go.sh)", "(cd /work/shop && bash -c './go.sh')", "cd /work/shop && (npm test) && ./go.sh",
                            "cd /work/shop && x=$(cd /manager && pwd); ./go.sh", "cd /work/shop && eval './go.sh'", "cd /work/shop && find . -name a -exec true {} \\; && ./go.sh",
                            "cd /work/shop && gh api -X PATCH repos/{owner}/{repo}/issues/1"])
         self.check("deny", ["cd /work/shop && git push origin develop", "git -C /work/shop push origin develop"])
-        self.check("allow", ["./go.sh", "cd /work/site && ./go.sh", "cd /work/shopping && ./go.sh", "(cd /work/shop && npm test); ./go.sh", "(cd /work/shop && npm test); (./go.sh)",
+        self.check("allow", ["./go.sh", "cd /work/site && ./go.sh", "cd /work/shopping && ./go.sh", "(cd /work/shop && npm test); ./go.sh", "(cd /work/shop; case x in a) ls;; esac); ./go.sh", "(cd /work/shop && npm test); (./go.sh)",
                              "(cd /work/shop && git pull); git push origin develop", 'x="$(cd /work/shop && pwd)"; ./go.sh', "bash -c 'cd /work/shop'; ./go.sh", "git push origin develop", "cd /work/shop && npm test"])
 
 

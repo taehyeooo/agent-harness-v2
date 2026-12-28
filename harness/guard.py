@@ -815,7 +815,8 @@ def api_paths(args):
     args = list(args)
     if "api" not in args:
         return []
-    plain, _ = split_values(args[args.index("api") + 1:], API_VALUES)
+    rest = [a for a in args[args.index("api") + 1:] if not re.fullmatch(r"-i?X=?\w+", a) or a == "-iX"]  # -XPATCH의 H는 -H가 아니다
+    plain, _ = split_values(rest, API_VALUES)
     return [p for p in map(api_path, plain) if p]
 
 
