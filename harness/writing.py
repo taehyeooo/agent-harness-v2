@@ -11,7 +11,8 @@ import sys
 MAX_DASHES = 1
 # 검사하지 않는 부분: 코드, 링크 주소, 주소, 꼬리말
 SKIP = [r"```.*?(```|\Z)", r"`[^`\n]*`", r"<!--.*?-->", r"(?<=\])\([^)\s]*\)", r"https?://\S+",
-        r"(?m)^[A-Za-z-]+-[Bb]y: .*$", r"\A\w+\([^)\n]*\)!?(?=:)", r"\|\s*[-—–]\s*(?=\|)", r"\d\S{0,2}[–~-]\d"]
+        r"(?m)^[A-Za-z-]+-[Bb]y: .*$", r"\A\w+\([^)\n]*\)!?(?=:)", r"\|\s*[-—–]\s*(?=\|)"]
+RANGE = re.compile(r"\d\S{0,2}[–~-](?=\d)")
 DASH = re.compile(r"[—–]|(?<=\S) -{1,2} (?=\S)|(?<=[가-힣])--(?=[가-힣])")
 # 한글이 든 괄호, 또는 한글 뒤에 붙은 영어 괄호
 GLOSS = re.compile(r"[\w)\]*`] ?[(（][^()（）\n]*[가-힣][^()（）\n]*[)）]|[가-힣`] ?[(（][A-Za-z][^()（）\n]*[)）]")
@@ -20,6 +21,7 @@ GLOSS = re.compile(r"[\w)\]*`] ?[(（][^()（）\n]*[가-힣][^()（）\n]*[)）
 def problems(text):
     for pattern in SKIP:
         text = re.sub(pattern, "`", text, flags=re.S if pattern.startswith(("```", "<!--")) else 0)
+    text = RANGE.sub("0", text)
     found = []
     dashes = len(DASH.findall(text))
     if dashes > MAX_DASHES:
