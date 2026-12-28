@@ -50,7 +50,7 @@ DEPLOY_VALUES = {f"--{n}" for n in (  # 배포 명령에서 다음 단어를 값
 DEPLOY_SHORTS = {"gh": {"-n", "-t", "-F", "-R"}, "kubectl": {"-f", "-l", "-k", "-o", "-c"}, "helm": {"-f", "-o"}, "firebase": {"-m"}, "eas": {"-p", "-e", "-m"},
                  "terraform": {"-var", "-var-file", "-target"}, "netlify": {"-d", "-m", "-s", "-a"}}
 SED = {"sed", "gsed"}
-PASSING = {"head", "tail", "sort", "uniq", "tac", "tee", "cat", "sed", "gsed", "tr", "cut", "awk", "gawk", "read"}  # 받은 이름을 그대로 넘긴다
+NO_NAMES = {"wc", "md5", "md5sum", "cksum", "shasum", "sha1sum", "sha256sum", "dirname", "du", "stat", "file"}  # 받은 이름을 그대로 넘기지 않는다
 SAFE_WORDS = {"example", "sample", "template", "dist", "defaults", "pub"}
 EXTENSIONS = {"ts", "tsx", "js", "jsx", "mjs", "py", "md", "txt", "java", "kt", "go", "rs", "swift", "sh", "css", "html", "sql", "json", "yml", "yaml", "toml"}
 NAMES_ONLY = {"-q": "quiet", "-c": "count", "-l": "files-with-matches", "-L": "files-without-match", "--name-only": "files-with-matches"}
@@ -216,27 +216,44 @@ def edits_in_place(name, args):
     return False
 
 
-def literal(pattern):
-    """정규식이 그대로 읽어도 되는 글자면 (글자, 앞뒤를 못박았는지), 아니면 None."""
-    text = pattern.replace(QUOTED, "$")
-    plain = text.removeprefix("^").removesuffix("$").replace("\\.", ".")
-    return (plain, text[:1] == "^" or text[-1:] == "$") if re.fullmatch(r"[\w./-]+", plain) else None
+def anywhere(path):
+    """어느 폴더에 있는지 모르는 이름. 이미 자리를 적은 경로는 그대로 둔다."""
+    return path if path.startswith(("*", "/", "~", "$", "./", UNKNOWN)) else "*/" + path
 
 
-def picks(name, patterns, args, names):
+def shapes(pattern):
+    """정규식이 찾는 이름의 모양. '(^|/)\\.env.*'에서 .env를 꺼낸다."""
+    pieces = re.split(r"\\?[|()]", pattern.replace(QUOTED, "$"))
+    return [re.sub(r"^(\.[*+])+|(\.?[*+?])+$", "", q.strip("^$/")).replace("\\", "") for q in pieces]
+
+
+def picks(patterns, args, names):
     """grep을 지난 뒤 남을 수 있는 이름. 이름은 실제 경로가 아닐 수 있어, 확실히 빠지는 것만 뺀다."""
-    options = {a for a in args if a.startswith("-") and len(a) > 1 and a not in patterns}
-    if len(patterns) != 1 or not (found := literal(patterns[0])) or not all(re.fullmatch(r"-[vieEF]+|--(invert-match|ignore-case|regexp)", o) for o in options):
+    options = [a for a in args if a.startswith("-") and len(a) > 1 and a not in patterns]
+    if len(patterns) != 1 or not all(re.fullmatch(r"-[vieEF]+|--(invert-match|ignore-case|regexp|colou?r(=\w+)?)", o) for o in options):
         return names
-    text, pinned = found
-    if any("v" in o.lstrip("-") if o[:2] != "--" else o == "--invert-match" for o in options):
-        return [n for n in names if text not in n or pinned and n != text]
-    word = text.removeprefix(".")
-    if word in EXTENSIONS:
-        return [n for n in names if n.endswith("." + word)]
-    if word in SAFE_WORDS:  # find가 찾은 것은 폴더 이름을 모른다
-        return [n for n in names if n.startswith("*") or word in n]
-    return names
+    pattern = patterns[0].replace(QUOTED, "$")
+    start, end = pattern.startswith("^"), pattern.endswith("$")
+    text = pattern.removeprefix("^").removesuffix("$").replace("\\.", ".")
+    if not re.fullmatch(r"[\w./-]+", text):
+        return names
+    if any(re.fullmatch(r"-[a-zA-Z]*v[a-zA-Z]*|--invert-match", o) for o in options):
+        return [n for n in names if re.search(r"[\[{]", n) or text not in n or start and not n.startswith(text) or end and not n.endswith(text)]
+    word = text.rsplit(".", 1)[-1]
+    if word not in EXTENSIONS | SAFE_WORDS:
+        return names
+    if end and pattern.endswith("\\." + word + "$"):
+        return [n for n in names if re.search(r"[\[{]", n) or n.endswith("." + word)]
+    # 폴더와 이름을 다 아는 것만 뺀다. .env*는 .env로 시작하는 이름으로 본다
+    return [n for n in names if not re.fullmatch(r"[\w./-]*?(\.env[\w.-]*\*)?", n) or text.lower() in n.lower()]
+
+
+def script_given(name, args, values):
+    """찾을 글자나 스크립트를 옵션으로 줘서 첫 인수부터 파일인지."""
+    if any(o[-1] in "ef" and not o.startswith("--") or o in ("--regexp", "--file", "--expression") for o, _ in values):
+        return True
+    glued = r"-[nErsuza]*[ef].|--(expression|file)=" if name in SED else r"-[^-efABCmgtTdDjM]*[ef].|--(expression|file|regexp)="
+    return name in FILTERS | SED and any(re.match(glued, a) for a in args)
 
 
 def asks_help(args, i, switches):
@@ -322,7 +339,7 @@ class Scan:
 
     def __init__(self, ctx):
         self.ctx, self.cwd, self.switched, self.vars = ctx, ctx.cwd, {}, {}
-        self.found, self.loops, self.braces = {}, set(), None  # 파이프마다 find가 찾는 이름, for의 변수
+        self.found, self.loops, self.braces, self.lister = {}, set(), None, ""  # 파이프마다 find가 찾는 이름, for의 변수
 
     def value(self, text):
         """같은 명령 안에서 정한 변수를 채운다. 모르는 변수는 모르는 값으로 바꾼다."""
@@ -380,7 +397,7 @@ class Scan:
         given = args + handed + (self.found.get(cmd.level, []) if cmd.piped else [])
         if self.secret(name, given):
             yield "secret-edit" if edits_in_place(name, given) else "secret"
-        self.found[cmd.level] = self.names(name, args, cmd.after, self.found.get(cmd.level, []))
+        self.found[cmd.level] = self.names(name, args, cmd, self.found.get(cmd.level, []))
         if name == "read" and args:  # ls .env* | while read f
             self.vars.pop(args[-1], None)
             if self.found[cmd.level]:
@@ -405,7 +422,7 @@ class Scan:
         elif name == "find":
             yield from self.find(args, cmd.level)
         elif name in ("fd", "fdfind") and (at := next((i for i, a in enumerate(args) if a in ("-x", "--exec", "-X", "--exec-batch")), None)) is not None:
-            names = self.names(name, args[:at], False, [])
+            names = self.names(name, args[:at], Command(args), [])
             inner = [w.replace("{}", names[0]) if names else w for w in args[at + 1:]] + ([] if any("{}" in a for a in args) else names)
             for c in expand([Command(inner)]):
                 yield from self.rules(c)
@@ -428,7 +445,7 @@ class Scan:
                 group = []
             elif a in ("-o", "-or"):
                 found, group = found + group, []
-        found = [f if f.startswith("*") else "*/" + f for f in found + group]  # 어느 폴더에 있는지 모른다
+        found = list(map(anywhere, found + group))
         for i, a in enumerate(args):
             if a in ("-exec", "-execdir", "-ok"):
                 inner = []
@@ -496,20 +513,18 @@ class Scan:
             if name == "jq":
                 args = jq_files(args)
             plain, values = split_values(args, SEARCH_VALUES.get(name, GREP_VALUES))
-            given = any(o[-1] in "ef" and not o.startswith("--") or o in ("--regexp", "--file", "--expression") for o, _ in values)
-            given = given or any(re.match(r"-[^-efABCmgtTdDjM]*[ef].|--(expression|file|regexp)=" if name not in SED else r"-[nErsuza]*[ef].|--(expression|file)=", a)
-                                 for a in args) and name in FILTERS | SED
+            given = script_given(name, args, values)
             globs = [v for o, v in values if o in ("-g", "--glob", "--iglob", "--include") and not v.startswith("!")]
             return any(map(self.secret_arg, plain[0 if given else 1:] + globs))
         return False
 
-    def names(self, name, args, after, before):
+    def names(self, name, args, cmd, before):
         """다음 명령에 넘겨줄 이름 가운데 비밀값 파일. ls .env* | xargs cat을 알아본다."""
         rows = []
         if name in ("ls", "echo", "printf"):
             rows = [w for a in args if not a.startswith("-") for w in self.value(a).split()]
         elif name in ("fd", "fdfind"):
-            rows = [found[0] if (found := literal(a)) else a for a in split_values(args, FD_VALUES)[0]]
+            rows = [anywhere(q) for a in split_values(args, FD_VALUES)[0] for q in [a, *shapes(a)]]
         elif name == "git" and "ls-files" in args:
             rows = [a for a in split_values(args[args.index("ls-files") + 1:], {"-x", "--exclude", "-X", "--exclude-from"})[0] if not git_excluded(a)]
         elif name in FILTERS:
@@ -517,20 +532,25 @@ class Scan:
             patterns = [self.value(v) for o, v in values if o in ("-e", "--regexp")]
             patterns, files = (patterns, plain) if patterns else (list(map(self.value, plain[:1])), plain[1:])
             if any(re.fullmatch(r"-[a-zA-Z]*l[a-zA-Z]*|--(files|files-with-matches|name-only)", a) for a in args):
-                rows = files + [v for o, v in values if o in ("-g", "--glob", "--iglob", "--include") and not v.startswith("!")]
-            elif after and not files and not any(re.fullmatch(r"-[a-zA-Z]*[rRcq][a-zA-Z]*|--(recursive|count|quiet)", a) for a in args):
+                rows = files + [anywhere(v) for o, v in values if o in ("-g", "--glob", "--iglob", "--include") and not v.startswith("!")]
+            elif cmd.after and not files and not any(re.fullmatch(r"-[a-zA-Z]*[rRcq][a-zA-Z]*|--(recursive|count|quiet)", a) for a in args):
                 if before or any(re.fullmatch(r"-[a-zA-Z]*v[a-zA-Z]*|--invert-match", a) for a in args):
-                    return picks(name, patterns, args, before)
-                rows = [found[0] for found in map(literal, patterns) if found]  # 어떤 이름에서 고르는지 모르면 패턴으로 짐작한다
-        elif after and name in PASSING:
-            return before
-        return [r for r in map(self.value, rows) if secret_file(r)]
+                    return picks(patterns, args, before)
+                # 어떤 이름에서 고르는지 모르면 패턴으로 짐작한다. ls가 낸 이름에는 폴더가 없다
+                rows = [q if self.lister == "ls" else anywhere(q) for p in patterns for q in shapes(p)]
+                rows = [r + "*" if secret_file(r) and re.search(r"(^|/)\.env$", r) and not patterns[0].endswith(("$", QUOTED)) else r for r in rows]  # .env.local도 고른다
+            else:
+                return []
+        elif cmd.after and name not in NO_NAMES:
+            return list(map(anywhere, before)) if name in ("realpath", "readlink") else before
+        self.lister = name
+        return [r for r in map(self.value, rows) if secret_file(r)] + (before if cmd.piped and name not in NO_NAMES else [])
 
     def takes_names(self, name, args):
         """$( )의 결과를 파일 이름으로 받는지. grep의 첫 인수는 찾을 글자다."""
         if name in FILTERS:
             plain, values = split_values(args, GREP_VALUES)
-            args = plain if any(o in ("-e", "--regexp") for o, _ in values) else plain[1:]
+            args = plain if script_given(name, args, values) else plain[1:]
         return any(UNKNOWN in a and LISTED not in a for a in args)
 
     def secret_arg(self, text):
