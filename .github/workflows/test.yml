@@ -18,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows는 오래 걸려 main에 들어갈 때만 돌린다
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
         python: ["3.11", "3.14"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
