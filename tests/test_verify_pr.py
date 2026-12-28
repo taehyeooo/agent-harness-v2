@@ -135,7 +135,7 @@ class VerifyPrTest(TaskCase):
         with self.assertRaisesRegex(Refused, "하네스가 맡긴 T1"):
             self.verify(headRefName="feat/other")
         self.verify()
-        with self.assertRaisesRegex(Refused, "PR #7로 등록"):
+        with self.assertRaisesRegex(Refused, "PR #7로 등록.*harness task done sample T2, 아니면"):
             self.verify(number=8)
 
     def test_overlap_does_not_stop_a_review_but_new_work_waits(self):
@@ -168,6 +168,68 @@ class VerifyPrTest(TaskCase):
         self.verify()
         tasks.cancel(self.store, "sample", "T1", self.runner, "기준 바꿈")
         self.assertEqual(self.verify(), "T2")
+
+    def test_registered_pull_request_does_not_stop_work_in_progress(self):
+        self.add(owned_paths=["src/"])
+        self.start()
+        self.runner.set_status(self.worker()["handle"], "finished")
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        self.verify()
+        self.assertEqual(decisions.answer(self.store, "sample", "D1", "1", None, self.runner), [])
+        self.assertEqual(self.task()["status"], "running")
+
+    def test_cancel_does_not_erase_failures(self):
+        self.verify()
+        self.record([FINDING])
+        tasks.cancel(self.store, "sample", "T1", self.runner, "기준 바꿈")
+        with self.assertRaisesRegex(Refused, "T1에서 이미 검증에 떨어진 커밋"):
+            self.verify()
+        self.push()
+        self.assertEqual(self.verify(), "T2")
+        self.assertEqual((self.task("T2")["fix_rounds"], len(self.task("T2")["rejected"])), (1, 1))
+
+    def test_dismissed_finding_is_verified_again_without_a_new_commit(self):
+        self.verify()
+        self.record([FINDING])
+        decisions.ask(self.store, "sample", QUESTION, "T1", self.runner)
+        with mock.patch("harness.cli.get_runner", return_value=self.runner):
+            out = self.ok("decision", "answer", "sample", "D1", "--answer", "지적이 틀렸다", "--effect", "dismiss")
+        self.assertIn("다음: harness verify pr sample 7", out)
+        self.assertNotIn("task retry", self.ok("status", "sample"))
+        self.verify()
+        self.assertEqual(self.task()["status"], "verifying")
+
+    def test_calling_again_during_a_review(self):
+        self.verify()
+        with self.assertRaisesRegex(Refused, "harness verify start sample T1 --replace"):
+            self.verify()
+
+    def test_renamed_branch_is_the_same_pull_request(self):
+        self.verify()
+        self.record([FINDING])
+        self.push()
+        self.assertEqual(self.verify(headRefName="feat/pay-2"), "T1")
+        self.assertEqual(self.task()["branch"], "feat/pay-2")
+
+    def test_commit_is_fetched_and_a_failed_start_can_be_repeated(self):
+        origin, other = self.tmp / "origin.git", self.tmp / "other"
+        git(self.tmp, "clone", "-q", "--bare", str(self.repo), str(origin))
+        git(self.repo, "remote", "add", "origin", str(origin))
+        git(self.tmp, "clone", "-q", "-b", "feat/pay", str(origin), str(other))
+        git(other, "commit", "-q", "--allow-empty", "-m", "다른 기기")
+        self.head = git(other, "rev-parse", "HEAD")
+        with self.assertRaises(HarnessError):
+            self.verify()  # 아직 올리지 않았다
+        self.assertEqual(self.task()["status"], "verifying")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/feat/pay")
+        self.assertEqual(self.verify(), "T1")
+        self.assertEqual(git(self.worker()["path"], "rev-parse", "HEAD"), self.head)
+
+    def test_branch_name_is_not_read_as_an_option(self):
+        git(self.repo, "remote", "add", "origin", str(self.repo))
+        with self.assertRaises(HarnessError):
+            self.verify(headRefName=f"--upload-pack=touch {self.tmp / 'ran'};git-upload-pack")
+        self.assertFalse((self.tmp / "ran").exists())
 
     def test_command(self):
         with self.github(), mock.patch("harness.cli.get_runner", return_value=self.runner):

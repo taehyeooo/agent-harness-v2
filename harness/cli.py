@@ -288,6 +288,10 @@ def cmd_check_run(a):
 def cmd_decision_answer(a):
     print_notes(decisions.answer(config.open_store(), a.slug, a.id, a.answer, a.effect, get_runner()))
     print(f"답을 기록했습니다: {a.id}")
+    store = config.open_store()
+    if tid := decisions.get(store, a.slug, a.id)["task"]:
+        if (task := tasks.get(store, a.slug, tid)).get("adopted"):
+            print(f"다음: {next_step(store, a.slug, task)}")
 
 
 def cmd_decision_list(a):
@@ -320,6 +324,8 @@ def next_step(store, slug, t):
         run = tasks.last_run(t, "verify")
         return f"harness verify {'record' if run and run['state'] == 'running' else 'start'} {slug} {t['id']}"
     if t["status"] == "running" and t.get("adopted"):
+        if not t["request"]:  # 지적을 기각해 고칠 것이 없다
+            return f"harness verify pr {slug} {t['pr']}"
         return f"harness task retry {slug} {t['id']}로 지적을 보고 고쳐 올린 뒤 harness verify pr {slug} {t['pr']}"
     if t["status"] == "running" and t["request"]:
         return f"harness task {'retry' if t['request']['kind'] == 'fix' else 'resume'} {slug} {t['id']}"

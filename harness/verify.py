@@ -49,7 +49,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     old = tasks.last_run(task, "verify")
     if old and old["state"] in tasks.LIVE:
         if not replace:
-            raise Refused("이미 검증하고 있습니다. 새로 시작하려면 --replace를 붙이세요.")
+            raise Refused(f"이미 검증하고 있습니다. 새로 시작하려면 harness verify start {slug} {tid} --replace")
         tasks.stop_run(slug, tid, old, runner, gone)
     head = None
     if task["kind"] == "change":
@@ -71,7 +71,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     def folder():
         base = head
         if head and not run_git(repo, "remote", "get-url", "origin", check=False).returncode:
-            run_git(repo, "fetch", "-q", "origin", task["branch"])
+            run_git(repo, "fetch", "-q", "origin", f"refs/heads/{task['branch']}")  # 이름이 옵션으로 읽히지 않게 한다
         elif not head:
             base = tasks.base_ref(repo, project["base_branch"])
         name = f"{slug}-{tid.lower()}-{run['id']}"

@@ -150,15 +150,22 @@ def adopt(store, slug, info, paths, data=None):
         project = projects.require(tx.read(projects.rel(slug)), slug)
         if info["baseRefName"] != project["base_branch"]:
             raise Refused(f"{info['baseRefName']} 위에 쌓은 PR입니다. 앞 PR이 병합된 뒤 기준을 {project['base_branch']}로 바꾸고 검증하세요.")
-        task = next((t for _, t in all_tasks(store, slug) if t["branch"] == info["headRefName"] and t["status"] not in CLOSED), None)
+        rows = [t for _, t in all_tasks(store, slug)]
+        live = [t for t in rows if t["status"] not in CLOSED]
+        task = next((t for t in live if t["pr"] == pr), None) or next((t for t in live if t["branch"] == info["headRefName"]), None)
         if task:
             check_again(slug, task, pr, head, data)
+            task["branch"] = info["headRefName"]
             if task["status"] != "verifying":
                 move(store, slug, task, "verifying", "고친 커밋을 다시 검증")
                 task.update(head=head, verdict=None, request=None, owned_paths=paths)
         else:
             task = build({**adopted_defaults(project, info, data or {}), **(data or {}), "owned_paths": ["."]}, project)
             task.update(id=next_id(store, slug), adopted=True, branch=info["headRefName"], pr=pr, head=head, owned_paths=paths)
+            if old := [t for t in rows if t["pr"] == pr]:  # 그만두고 다시 등록해도 떨어진 커밋과 고친 횟수는 남는다
+                task.update({k: old[-1][k] for k in ("fix_rounds", "extra_rounds")}, rejected=[r for t in old for r in rejected(t)])
+                if head in task["rejected"]:
+                    raise Refused(f"{old[-1]['id']}에서 이미 검증에 떨어진 커밋입니다. 고친 커밋을 올려야 합니다. 지적은 harness verify show {slug} {old[-1]['id']}로 봅니다.")
             check_room(store, slug, task)
             task["status"] = "verifying"
             log(task, f"직접 연 세션의 PR #{pr} 등록")
@@ -184,7 +191,7 @@ def check_again(slug, task, pr, head, data):
     if not task.get("adopted"):
         raise Refused(f"하네스가 맡긴 {tid}의 브랜치입니다. harness status {slug}가 알려 주는 대로 하세요.")
     if task["pr"] != pr:
-        raise Refused(f"{tid}가 같은 브랜치의 PR #{task['pr']}로 등록돼 있습니다. harness task cancel {slug} {tid}로 그만둔 뒤 다시 하세요.")
+        raise Refused(f"{tid}가 같은 브랜치의 PR #{task['pr']}로 등록돼 있습니다. 그 PR을 병합했으면 harness task done {slug} {tid}, 아니면 harness task cancel {slug} {tid}로 끝낸 뒤 다시 하세요.")
     if data is not None:
         raise Refused(f"이미 {tid}로 등록했습니다. 재는 방법을 바꾸려면 harness task cancel {slug} {tid}로 그만둔 뒤 다시 하세요.")
     if task["status"] == "blocked":
@@ -238,7 +245,9 @@ def check_room(store, slug, task):
     for s, t in active:
         for a in task["owned_paths"]:
             for b in t["owned_paths"]:
-                if s == slug and not task.get("adopted") and overlaps(a, b):  # 이미 올린 PR은 파일을 고치러 가지 않는다
+                # 이미 올린 PR은 겹쳐도 검증한다. 그 PR 때문에 새 작업은 기다리지만 하던 작업은 멈추지 않는다
+                free = task.get("adopted") or (t.get("adopted") and task["status"] != "todo")
+                if s == slug and not free and overlaps(a, b):
                     raise Refused(f"{t['id']}가 같은 파일을 맡고 있습니다: {a}, {b}")
 
 
