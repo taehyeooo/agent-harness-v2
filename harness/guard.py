@@ -37,9 +37,10 @@ GREP_VALUES = {"-A", "-B", "-C", "-m", "-e", "-f", "-g", "-t", "-T", "-j", "-M",
                "--iglob", "--type", "--max-count", "--regexp", "--file", "--context", "--after-context", "--before-context"}
 SEARCH_VALUES = {"sed": {"-e", "-f"}, "awk": {"-F", "-v", "-f"}, "gawk": {"-F", "-v", "-f"}, "jq": {"-f", "--indent"}, "yq": set()}
 SSH_VALUES = {f"-{c}" for c in "bcDEeFIiJLlmOopQRSWw"}
-GIT_GREP_VALUES = {"-A", "-B", "-C", "-e", "-f", "-m", "--max-count", "--max-depth", "--threads", "--context", "--after-context", "--before-context"}
+GIT_GREP_VALUES = {"--max-count", "--max-depth", "--threads", "--context", "--after-context", "--before-context"}
 GH_VALUES = {"-R", "--repo", "-H", "--header", "-q", "--jq", "--hostname", "-b", "--body", "-t", "--title", "--subject", "-F", "--body-file", "-A", "--author-email",
-             "--match-head-commit"}
+             "--match-head-commit", "-p", "--preview", "--input", "--cache"}
+GH_SWITCHES = {"-s", "--squash", "-m", "--merge", "-r", "--rebase", "-d", "--delete-branch", "--auto", "--disable-auto", "--admin"}  # 값을 받지 않는다
 DOCKER_VALUES = {"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index"}
 COMMON_VALUES = {"--token", "--access-token", "--auth-token", "--api-key", "--password", "--registry"}
 VALUES = {  # 다음 단어를 값으로 받는 옵션
@@ -131,9 +132,16 @@ def _secret_file(path):
 
 def git_secret(text):
     """git에 준 경로나 HEAD:경로가 비밀값 파일인지. :!와 :(exclude)는 빼라는 뜻이다."""
-    if m := re.match(r":\(([^)]*)\)", text):
-        return "exclude" not in m[1].split(",") and secret_file(text[m.end():])
-    return not text.startswith((":!", ":^")) and secret_file(text.split(":", 1)[-1])
+    if m := re.match(r":\(([^)]*)\)|:([/!^]+):?", text):
+        magic, path = (m[1] or "").split(","), text[m.end():]
+        return "exclude" not in magic and not set("!^") & set(m[2] or "") and secret_file(path.lower() if "icase" in magic else path)
+    return secret_file(text.rsplit(":", 1)[-1])
+
+
+def asks_help(args, i):
+    """args[i]의 --help가 정말 도움말인지. 앞 단어가 값을 받는 옵션일 수 있으면 아니라고 본다."""
+    before = args[i - 1] if i else ""
+    return before in GH_SWITCHES or not (before.startswith("-") or re.search(rf"[${{*?\[{UNKNOWN}{CURRENT}]", before))
 
 
 def split_values(args, takes):
@@ -405,13 +413,29 @@ class Scan:
             yield "deploy"
 
     def git_grep(self, args):
-        """추적하는 비밀값 파일의 내용을 보여 주는 검색. 파일 이름이나 개수만 보여 주면 아니다."""
-        shown = args[:args.index("--")] if "--" in args else args
-        if any(re.fullmatch(r"-[^-efABCm]*[qclL][a-zA-Z]*|--(quiet|count|name-only|files-with(out)?-match(es)?)", a) for a in shown):
-            return False
-        plain, values = split_values(args, GIT_GREP_VALUES)
-        given = any(o[-1] in "ef" and not o.startswith("--") for o, _ in values) or any(re.match(r"-[^-efABCm]*[ef].", a) for a in shown)
-        return any(map(git_secret, plain[0 if given else 1:]))
+        """추적하는 비밀값 파일의 내용을 보여 주는 검색. 파일 이름이나 개수만 보여 주면 아니다. -O는 찾은 파일을 통째로 연다."""
+        names = pager = given = False
+        plain, args = [], list(args)
+        while args:
+            a = args.pop(0)
+            if a == "--":
+                plain += args
+                break
+            if not a.startswith("-") or a == "-":
+                plain.append(a)
+            elif a.startswith("--"):
+                pager = pager or a.startswith("--op")
+                if re.fullmatch(r"--(no-)?(quiet|count|name-only|files-with(out)?-match(es)?)", a):
+                    names = not a.startswith("--no-")
+                if a in GIT_GREP_VALUES:
+                    args = args[1:]
+            else:  # 묶은 옵션은 값을 받는 글자에서 끝나고, 뒤에 붙은 것이 없으면 다음 단어가 값이다
+                flags, takes, value = re.match(r"-([^efABCmO]*)([efABCmO]?)(.*)", a, re.S).groups()
+                names = names or bool(set("qclL") & set(flags))
+                pager, given = pager or takes == "O", given or takes in ("e", "f")
+                if takes and takes != "O" and not value:
+                    args = args[1:]
+        return (pager or not names) and any(map(git_secret, plain[0 if given else 1:]))
 
     def protected_push(self, args, folder):
         flags, names, args = set(), [], list(args)
@@ -442,7 +466,7 @@ class Scan:
         plain, method, i = [], None, 0
         while i < len(args):
             a = args[i]
-            if a == "--help" or a == "-h" and plain[:1] != ["auth"]:  # auth의 -h는 호스트를 받는다
+            if (a == "--help" or a == "-h" and plain[:1] != ["auth"]) and asks_help(args, i):  # auth의 -h는 호스트를 받는다
                 return
             if a == "--":
                 plain += args[i + 1:]
