@@ -314,6 +314,16 @@ def positional(words):
     return [words[0], *split_values(words[1:], VALUES.get(words[0], set()) | COMMON_VALUES)[0]] if words else []
 
 
+def python_module(args):
+    """python -u -m harness처럼 모듈을 부르면 모듈 이름 다음의 자리. 아니면 0이다."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if re.fullmatch(r"-[a-zA-Z]*m", args[i]):
+            return i + 2 if i + 1 < len(args) else 0
+        i += 2 if args[i] in ("-W", "-X") else 1
+    return 0
+
+
 def through_runner(words):
     """npx, pnpm exec, yarn <도구>처럼 다른 도구를 부르는 앞부분을 벗긴다."""
     if not words:
@@ -477,8 +487,10 @@ class Scan:
             yield from self.gh(args, aimed, f"{cmd.stdin or ''} {fed}")
         elif name == "harness":
             yield from self.harness(args)
-        elif re.fullmatch(r"python[\d.]*|py", name) and args[:2] == ["-m", "harness"]:
-            yield from self.harness(args[2:])
+        elif re.fullmatch(r"python[\d.]*(\.exe)?|py", name) and (at := python_module(args)) and args[at - 1] == "harness":
+            yield from self.harness(args[at:])
+        elif name == "harness.exe":
+            yield from self.harness(args)
         elif name == "cd" and args:
             self.cwd = self.path(args[-1])
         elif name == "find":
@@ -762,14 +774,14 @@ class Scan:
                 yield "deploy"
 
     def harness(self, args):
+        args = [self.value(a) for a in args]
         pair = tuple(a for a in args if not a.startswith("-"))[:2]
         if pair == ("guard", "uninstall") and not {"--help", "-h"} & set(args):
             yield "uninstall"
         if pair == ("guard", "allow-merge") and not {"--help", "-h"} & set(args):
             yield "allow-merge"
         if pair == ("task", "merge") and self.ctx.merge_deploys:
-            names = [self.value(a) for a in args]
-            if any(n in self.ctx.merge_deploys or re.search(rf"[{UNKNOWN}{QUOTED}{LISTED}{CURRENT}{{}}]", n) for n in names):
+            if any(n in self.ctx.merge_deploys or re.search(rf"[{UNKNOWN}{QUOTED}{LISTED}{CURRENT}{{}}]", n) for n in args):
                 yield "deploy"
         if self.ctx.worker and args and args[0] not in HARNESS_READ and pair not in HARNESS_READ_PAIRS and "--help" not in args:
             yield "worker-harness"

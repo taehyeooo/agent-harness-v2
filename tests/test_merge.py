@@ -1,14 +1,63 @@
 """매니저의 병합. 실제 GitHub은 부르지 않는다."""
+import contextlib
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
-from harness import config, github, guard, merge, tasks
+from harness import config, github, guard, guard_hook, merge, projects, tasks
 from harness.store import HarnessError, Refused
+from tests import test_guard
+from tests.helpers import TempCase
 from tests.test_verify import VerifyCase
 
 HEAD = "a" * 40
+
+
+@contextlib.contextmanager
+def terminal():
+    with mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: True)), mock.patch.object(sys, "stdout", mock.Mock(isatty=lambda: True)):
+        yield
+
+
+class TicketTest(TempCase):
+    """실행 전 검사가 허가를 주는 때."""
+    hook = test_guard.HookTest.hook
+
+    def setUp(self):
+        super().setUp()
+        self.ok("init", "--state-dir", self.state, "--machine", "test-pc")
+        self.repo = self.tmp / "manager"
+        self.repo.mkdir()
+        with config.edit() as c:
+            c["merge_projects"] = {"sample": {"mode": "auto"}, "shop": {"mode": "ask"}}
+
+    def ticket(self, command, slug="sample", **kw):
+        self.hook(command, **kw)
+        return guard_hook.take_ticket(slug, "T1")
+
+    def test_only_the_plain_command_gets_one(self):
+        self.assertEqual(self.ticket("harness task merge sample T1"), "allow")
+        self.assertEqual(self.ticket("harness task merge shop T1", "shop"), "ask")
+        self.assertEqual(self.ticket("harness task merge shop T1", "shop", args=["--codex"]), "")
+        for c in ("harness task merge other T1", "harness task merge sample T2", "echo harness task merge sample T1", "cd /x && harness task merge sample T1",
+                  "echo shop T1 | xargs harness task merge", "bash m.sh", "AGENT_HARNESS_HOME=/x harness task merge sample T1", "harness task merge ../sample T1",
+                  "M=merge; harness task $M sample T1", "ls\nharness task merge sample T1"):
+            self.assertEqual(self.ticket(c), "", c)
+
+    def test_worker_never_gets_one(self):
+        folder = self.tmp / "work"
+        folder.mkdir()
+        config.set_worker("sample/T1/run-1", {"path": str(folder), "role": "implement", "handle": "x"})
+        self.assertEqual(self.ticket("harness task merge sample T1", folder=folder), "")
+
+    def test_broken_setting_does_not_block_tools(self):
+        for broken in ("auto", 3, ["x"], {"sample": None}, {"sample": {"mode": ["x"]}}):
+            with config.edit() as c:
+                c["merge_projects"] = broken
+            self.assertEqual(self.hook("ls")[1]["permissionDecision"], "allow")
+            self.assertEqual(self.hook("harness task merge sample T1")[0], 0)
 
 
 class MergeTest(VerifyCase):
@@ -21,7 +70,8 @@ class MergeTest(VerifyCase):
             c.update(guard_projects=["sample"], guard_command=sys.executable)
 
     def allow(self, how="--no-deploys"):
-        self.ok("guard", "allow-merge", "sample", how)
+        with terminal():
+            merge.allow(self.store, "sample", how == "--deploys")
 
     def change(self, verdict=None, **fields):
         with tasks.edit(self.store, "sample", "T1", "바꿈") as t:
@@ -29,8 +79,10 @@ class MergeTest(VerifyCase):
             if t["verdict"]:
                 t["verdict"].update(verdict or {})
 
-    def merge(self, after="MERGED", **info):
+    def merge(self, after="MERGED", ticket="allow", **info):
         """(부른 gh 명령들). 거절하면 Refused가 난다."""
+        if ticket:
+            guard_hook.give_ticket("harness task merge sample T1", ticket)
         t = self.task()
         now = {"number": 12, "state": "OPEN", "headRefName": t["branch"], "baseRefName": "main", "headRefOid": HEAD, "mergedAt": None,
                "labels": [], "isDraft": True, **info}
@@ -57,6 +109,13 @@ class MergeTest(VerifyCase):
                 self.assertEqual(ready[:3], ("pr", "ready", "12"))
                 self.assertEqual(done, ("pr", "merge", "12", "-R", "owner/sample", "--merge", "--match-head-commit", HEAD))
         self.assertEqual(len(self.merge(isDraft=False)), 1)
+
+    def test_command(self):
+        self.allow()
+        guard_hook.give_ticket("harness task merge sample T1", "allow")
+        now = {"number": 12, "state": "OPEN", "headRefName": self.task()["branch"], "baseRefName": "main", "headRefOid": HEAD, "labels": []}
+        with mock.patch.object(github, "pull_request", side_effect=[now, {**now, "state": "MERGED"}]), mock.patch.object(github, "gh"):
+            self.assertIn("harness task done sample T1", self.ok("task", "merge", "sample", "T1"))
 
     def test_other_commit_is_refused(self):
         self.allow()
@@ -91,22 +150,61 @@ class MergeTest(VerifyCase):
         with self.assertRaisesRegex(Refused, "아직 병합되지"):
             self.merge(after="OPEN")
 
-    def test_worker_is_refused(self):
+    def test_needs_a_fresh_ticket_every_time(self):
         self.allow()
-        folder = self.tmp / "worker"
-        folder.mkdir()
-        config.set_worker("sample/T9/run-1", {"path": str(folder), "role": "implement", "handle": "x"})
-        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(folder)}):
-            self.refused("워커")
-        with mock.patch.object(os, "getcwd", return_value=str(folder)):
-            self.refused("워커")
+        self.refused("허가하지 않은", ticket=None)
+        self.merge()
+        self.refused("허가하지 않은", ticket=None)  # 한 번 쓰면 없어진다
+        guard_hook.give_ticket("harness task merge sample T1", "allow")
+        old = time.time() - 3600
+        os.utime(guard_hook.ticket_file("sample", "T1"), (old, old))
+        self.refused("허가하지 않은", ticket=None)
+
+    def test_deploying_repo_needs_an_asked_ticket(self):
+        self.allow("--deploys")
+        self.refused("허가하지 않은", ticket="allow")
+        self.assertEqual(len(self.merge(ticket="ask")), 2)
+
+    def test_repo_or_branch_changed_after_turning_on(self):
+        self.allow()
+        for field, value in (("repo", "owner/shop"), ("base_branch", "release")):
+            real = projects.get(self.store, "sample")
+            with mock.patch.object(projects, "get", return_value={**real, field: value}):
+                self.refused("다시 켜야")
+        with mock.patch.object(merge, "target", return_value={"state_dir": "x"}):
+            self.refused("다시 켜야")
+
+    def test_task_changed_while_checking(self):
+        self.allow()
+        real, seen = tasks.get, []
+
+        def get(*a):
+            seen.append(a)
+            return {**real(*a), **({"status": "blocked"} if len(seen) > 2 else {})}
+        with mock.patch.object(tasks, "get", side_effect=get):
+            self.refused("상태가 바뀌었습니다")
+
+    def test_failure_after_ready_is_told(self):
+        def gh(*a):
+            if a[1] == "merge":
+                raise HarnessError("거절")
+        with mock.patch.object(github, "gh", side_effect=gh):
+            with self.assertRaisesRegex(HarnessError, "준비 상태로"):
+                github.merge("o/r", 1, HEAD, True)
+
+    def test_only_a_terminal_turns_it_on(self):
+        code, _, err = self.cli("guard", "allow-merge", "sample", "--no-deploys")
+        self.assertNotEqual(code, 0)
+        self.assertIn("터미널", err)
+        self.assertIsNone(merge.mode("sample"))
 
     def test_turning_the_guard_off_turns_merging_off(self):
         self.allow()
         with config.edit() as c:
             c["guard_projects"] = []
         self.refused("꺼져 있습니다")
-        self.assertNotEqual(self.cli("guard", "allow-merge", "sample", "--no-deploys")[0], 0)
+        with self.assertRaisesRegex(Refused, "guard install"):
+            self.allow()
         with config.edit() as c:
             c["guard_projects"] = ["sample"]
         self.ok("guard", "uninstall", "sample")
@@ -118,10 +216,16 @@ class MergeTest(VerifyCase):
         self.assertEqual(merge.mode("sample"), "ask")
         self.ok("guard", "block-merge", "sample")
         self.assertIsNone(merge.mode("sample"))
-        for broken in ("auto", ["sample"], {"sample": True}, {"sample": "모름"}):
-            with config.edit() as c:
-                c["merge_projects"] = broken
-            self.assertIsNone(merge.mode("sample"))
+        for broken in ("auto", ["sample"], 3, True, None, {"sample": "auto"}, {"sample": {"mode": "모름"}}, {"sample": {"mode": ["auto"]}}):
+            with self.subTest(broken):
+                with config.edit() as c:
+                    c["merge_projects"] = broken
+                self.assertIsNone(merge.mode("sample"))
+                self.ok("guard", "block-merge", "sample")
+                with config.edit() as c:
+                    c["merge_projects"] = broken
+                self.allow()
+                self.assertEqual(merge.mode("sample"), "auto")
 
     def fails(self, *args):
         try:
@@ -153,7 +257,8 @@ class MergeGuardTest(unittest.TestCase):
             self.assertEqual(self.decide(c, merge_deploys={"sample"}), ("deny", "merge"))
 
     def test_only_the_user_turns_it_on(self):
-        for c in ("harness guard allow-merge sample --no-deploys", "python3 -m harness guard allow-merge sample --deploys", "bash -c 'harness guard allow-merge sample --no-deploys'"):
+        for c in ("harness guard allow-merge sample --no-deploys", "python3 -m harness guard allow-merge sample --deploys", "bash -c 'harness guard allow-merge sample --no-deploys'",
+                  "python3 -u -m harness guard allow-merge sample --no-deploys", "harness.exe guard allow-merge sample --deploys", "A=allow-merge; harness guard $A sample --deploys"):
             self.assertEqual(self.decide(c), ("deny", "allow-merge"))
         self.assertEqual(self.decide("harness guard allow-merge --help")[0], "allow")
         self.assertEqual(self.decide("harness guard block-merge sample")[0], "allow")

@@ -39,7 +39,10 @@ def merge(repo, number, head, draft=False):
         raise HarnessError(f"커밋 번호 전체가 필요합니다: {head}")
     if draft:
         gh("pr", "ready", str(number), "-R", repo)
-    gh("pr", "merge", str(number), "-R", repo, "--merge", "--match-head-commit", head)
+    try:
+        gh("pr", "merge", str(number), "-R", repo, "--merge", "--match-head-commit", head)
+    except HarnessError as e:
+        raise HarnessError(f"{e}" + (f"\nPR #{number}은 초안에서 준비 상태로 바뀐 채 열려 있습니다." if draft else "")) from None
 
 
 def pull_files(repo, number):

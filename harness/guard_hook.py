@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,8 @@ from harness.store import HarnessError, Refused, read_json, run_git, write_text
 HELP = "검사가 고장 났다면 사용자가 터미널에서 harness guard uninstall <프로젝트>를 실행하면 꺼집니다."
 SETTINGS = ".claude/settings.local.json"
 TIMEOUT = 30
+MERGE = re.compile(r"\s*harness task merge ([\w-][\w.-]*) (T\d+)\s*")
+TICKET_SECONDS = 600  # 확인 창에 답하는 시간
 CUT = 400
 NAMES = r"[\w-]{0,40}(?:token|secret|passw(?:or)?d|pass|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|cookie|authorization)[\w-]{0,40}"
 VALUE = r"(?:'[^']*'?|\"[^\"]*\"?|[^\s'\"]+)"
@@ -109,7 +112,7 @@ def context(data):
                          root=git_root, is_branch=is_branch,
                          protected={"main", "master", project["base_branch"]}, deploy=project["deploy_commands"],
                          paid=project["paid_commands"], projects=all_projects(state)[0],
-                         merge_deploys={s for s, how in merge_modes().items() if how != "auto"}), slug
+                         merge_deploys={s for s, how in merge_modes().items() if how.get("mode") != "auto"}), slug
 
 
 def record(row):
@@ -169,6 +172,8 @@ def run(stream, codex=False):
         ctx, slug = context(data)
         verdict, rule, reason = guard.decide(tool, given, ctx)
         result = answer(verdict, reason, codex)
+        if tool in ("Bash", "PowerShell") and verdict in ("allow", "ask") and not ctx.worker and not (codex and verdict == "ask"):
+            give_ticket(given["command"], verdict)
         text = str(given.get("command") or given.get("file_path") or given.get("path") or "")
         if verdict == "allow" and given.get("command"):
             text = guard.outline(text)  # 허용한 명령은 이름만 남긴다
@@ -202,9 +207,31 @@ def enabled(slug):
 
 
 def merge_modes():
-    """매니저의 병합을 켠 프로젝트와 방식. 모양이 틀리면 켜지 않은 것으로 본다."""
+    """매니저의 병합을 켠 프로젝트와 {"mode", 켤 때의 레포와 브랜치}. 모양이 틀리면 켜지 않은 것으로 본다."""
     found = config.load().get("merge_projects")
-    return found if isinstance(found, dict) else {}
+    return {k: v for k, v in found.items() if isinstance(v, dict)} if isinstance(found, dict) else {}
+
+
+def ticket_file(slug, tid):
+    return config.config_dir() / "merge" / f"{slug}-{tid}"
+
+
+def give_ticket(command, verdict):
+    """매니저가 부른 병합 명령에 한 번 쓰는 허가를 남긴다. 명령이 이것 하나일 때만이다. 모르는 모양은 허가하지 않으면 된다."""
+    m = MERGE.fullmatch(command)
+    if m and m[1] in merge_modes():
+        write_text(ticket_file(*m.groups()), verdict)
+
+
+def take_ticket(slug, tid):
+    """허가를 쓰고 판정을 돌려준다. 없거나 오래됐으면 빈 글이다."""
+    file = ticket_file(slug, tid)
+    try:
+        age, verdict = time.time() - file.stat().st_mtime, file.read_text(encoding="utf-8")
+        file.unlink()  # 같은 허가를 둘이 쓰면 하나는 여기서 실패한다
+    except OSError:
+        return ""
+    return verdict if age < TICKET_SECONDS else ""
 
 
 def _load(file):
