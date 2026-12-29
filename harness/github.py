@@ -1,5 +1,6 @@
 """GitHub 조회. gh 명령을 부르는 코드는 이 파일에 둔다."""
 import json
+import re
 import shutil
 import subprocess
 
@@ -33,16 +34,51 @@ def pull_request(repo, number):
     return read_json(gh("pr", "view", str(number), "-R", repo, "--json", PR_FIELDS))
 
 
-def merge(repo, number, head, draft=False):
+def ready(repo, number):
+    gh("pr", "ready", str(number), "-R", repo)
+
+
+def merge(repo, number, head):
     """PR의 끝이 head일 때만 병합한다. 그사이 커밋이 올라오면 GitHub이 거절한다."""
     if len(head) != 40:
         raise HarnessError(f"커밋 번호 전체가 필요합니다: {head}")
-    if draft:
-        gh("pr", "ready", str(number), "-R", repo)
-    try:
-        gh("pr", "merge", str(number), "-R", repo, "--merge", "--match-head-commit", head)
-    except HarnessError as e:
-        raise HarnessError(f"{e}" + (f"\nPR #{number}은 초안에서 준비 상태로 바뀐 채 열려 있습니다." if draft else "")) from None
+    gh("pr", "merge", str(number), "-R", repo, "--merge", "--match-head-commit", head)
+
+
+def current(rows):
+    """(묶음, 이름, 결과, 순서)에서 같은 검사가 새로 돌아 밀려난 것을 뺀다. 새 실행이 건너뛰기만 했으면 옛 결과를 남긴다."""
+    return [(name, result) for key, name, result, at in rows
+            if not any(k == key and a > at and r not in ("SKIPPED", "NEUTRAL") for k, _, r, a in rows)]
+
+
+def ci(repo, number, head):
+    """head에서 돈 CI 검사의 (이름, 결과) 목록과, 그중 성공한 Actions 실행이 있는지. 끝나지 않은 것은 결과가 PENDING이다."""
+    # 검사 목록에는 아직 작업을 만들지 않은 Actions 실행이 없다. 실행 목록을 함께 본다
+    found = read_json(gh("api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"))
+    if found["total_count"] > len(found["workflow_runs"]):
+        raise HarnessError("CI 실행이 너무 많아 모두 확인할 수 없습니다.")
+    # 시각은 초 단위라 같을 수 있다. 번호로 앞뒤를 가른다
+    rows = [(("run", r["workflow_id"], r["event"]), r["name"], (r["conclusion"] or "").upper() if r["status"] == "completed" else "PENDING",
+             (r["created_at"], r["id"])) for r in found["workflow_runs"]]
+    ran = any(r["conclusion"] == "success" and not r["path"].startswith("dynamic/") for r in found["workflow_runs"])
+    info = read_json(gh("pr", "view", str(number), "-R", repo, "--json", "headRefOid,statusCheckRollup"))
+    if info["headRefOid"] != head:
+        raise HarnessError("CI를 확인하는 사이에 PR의 커밋이 바뀌었습니다.")
+    for i, c in enumerate(info["statusCheckRollup"] or []):
+        if "context" in c:  # 예전 방식의 커밋 상태
+            rows.append((("status", i), c["context"], (c["state"] or "").upper(), ()))
+            continue
+        group, job = c.get("workflowName"), re.search(r"/job/(\d+)", c.get("detailsUrl") or "")
+        # 다른 앱이 올린 검사는 이름이 같아도 같은 검사인지 알 수 없어 모두 본다
+        rows.append((("check", group, c["name"]) if group else ("check", i), f"{group} / {c['name']}" if group else c["name"],
+                     (c["conclusion"] or "").upper() if c["status"] == "COMPLETED" else "PENDING", (c.get("startedAt") or "", int(job[1]) if job else 0)))
+    return current(rows), ran
+
+
+def has_workflows(repo):
+    """켜져 있는 Actions 워크플로가 있나. GitHub이 스스로 만든 것은 빼고 본다."""
+    found = read_json(gh("api", f"repos/{repo}/actions/workflows?per_page=100"))
+    return any(w["state"] == "active" and not w["path"].startswith("dynamic/") for w in found["workflows"])
 
 
 def pull_files(repo, number):

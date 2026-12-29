@@ -1,12 +1,16 @@
 """매니저의 병합. 사용자가 이 기기의 설정에서 켠 프로젝트에서만, 검증이 판정한 커밋 그대로 병합한다."""
 import sys
+import time
 from datetime import datetime
 
 from harness import config, github, guard_hook, projects, risk, tasks
 from harness.risk import MARKS, worst
-from harness.store import Refused
+from harness.store import HarnessError, Refused
 
 ALLOWED = ("green", "orange")
+CI_PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")  # GitHub 필수 검사와 같은 기준이다
+CI_WAITING = ("PENDING", "EXPECTED")
+SETTLE = 15  # 초안을 푼 뒤 새로 도는 CI가 GitHub에 나타날 때까지 기다리는 초
 AUTO, ASK = "auto", "ask"  # ask는 병합이 곧 운영 배포인 레포다. 실행 전 검사가 병합마다 묻는다
 
 
@@ -52,6 +56,38 @@ def refusal(task):
     return ""
 
 
+def settle():
+    time.sleep(SETTLE)
+
+
+def ci_refusal(repo, number, head):
+    """CI 때문에 병합할 수 없는 까닭. 없으면 빈 글이다."""
+    found, ran = github.ci(repo, number, head)
+    names = lambda rows: ", ".join(dict.fromkeys(name for name, _ in rows))
+    if failed := [r for r in found if r[1] not in CI_PASSED + CI_WAITING]:
+        return f"통과하지 못한 CI 검사가 있습니다: {names(failed)}"
+    if waiting := [r for r in found if r[1] in CI_WAITING]:
+        return f"CI 검사가 아직 끝나지 않았습니다: {names(waiting)}. 끝난 뒤 같은 명령을 다시 부르세요."
+    if not ran and github.has_workflows(repo):
+        return "레포에 켜진 워크플로가 있는데 이 커밋에서 성공한 Actions 실행이 없습니다. 아직 시작하지 않았으면 끝난 뒤 다시 부르세요. 초안을 풀어야 도는 CI면 초안을 푼 뒤 다시 부르세요. 이 PR에서 돌지 않는 CI면 사용자가 병합합니다."
+    return ""
+
+
+def check(slug, tid, project, task):
+    """지금 GitHub의 PR이 병합할 수 있는 상태인지 보고 PR을 돌려준다."""
+    info, v = github.pull_request(project["repo"], task["pr"]), task["verdict"]
+    if info["state"] != "OPEN":
+        raise Refused(f"열린 PR이 아닙니다: {info['state']}. 이미 병합했으면 harness task done {slug} {tid}")
+    tasks.check_pr(project, task, info)
+    if info["headRefOid"] != v["head"]:
+        raise Refused(f"판정 뒤 커밋이 바뀌었습니다. 판정 {v['head'][:7]}, 지금 {info['headRefOid'][:7]}. harness task done {slug} {tid}로 되돌린 뒤 다시 검증하세요.")
+    if worst(risk.label_grade(info["labels"])) not in ALLOWED:  # 판정한 뒤에 붙은 등급일 수 있다
+        raise Refused("서비스 레포 Actions 등급이 🔴입니다. 이 병합은 사용자가 합니다.")
+    if why := ci_refusal(project["repo"], task["pr"], v["head"]):
+        raise Refused(why)
+    return info
+
+
 def merge(store, slug, tid, ticket=None):
     """병합하고 판정을 돌려준다. 조건에 하나라도 맞지 않으면 병합하지 않는다."""
     how, (given, made) = mode(slug), guard_hook.take_ticket(slug, tid, ticket)
@@ -67,18 +103,25 @@ def merge(store, slug, tid, ticket=None):
         raise Refused(f"실행 전 검사가 허가하지 않은 병합입니다. 훅이 켜진 매니저 세션에서, 다른 명령과 묶지 말고 harness task merge {slug} {tid}만 실행하세요.")
     if datetime.fromisoformat(task["verdict"]["at"]).timestamp() > made:
         raise Refused("병합을 부른 뒤에 판정이 새로 나왔습니다. 사용자가 확인한 커밋과 다를 수 있으니 같은 명령을 다시 부르세요.")
-    info, v = github.pull_request(project["repo"], task["pr"]), task["verdict"]
-    if info["state"] != "OPEN":
-        raise Refused(f"열린 PR이 아닙니다: {info['state']}. 이미 병합했으면 harness task done {slug} {tid}")
-    tasks.check_pr(project, task, info)
-    if info["headRefOid"] != v["head"]:
-        raise Refused(f"판정 뒤 커밋이 바뀌었습니다. 판정 {v['head'][:7]}, 지금 {info['headRefOid'][:7]}. harness task done {slug} {tid}로 되돌린 뒤 다시 검증하세요.")
-    if worst(risk.label_grade(info["labels"])) not in ALLOWED:  # 판정한 뒤에 붙은 등급일 수 있다
-        raise Refused("서비스 레포 Actions 등급이 🔴입니다. 이 병합은 사용자가 합니다.")
-    now = tasks.get(store, slug, tid)
-    if refusal(now) or now["verdict"] != v:
-        raise Refused("확인하는 사이에 작업 상태가 바뀌었습니다. harness status로 다시 확인하세요.")
-    github.merge(project["repo"], task["pr"], v["head"], info.get("isDraft"))
+    v = task["verdict"]
+
+    def unchanged():
+        now = tasks.get(store, slug, tid)
+        if refusal(now) or now["verdict"] != v:
+            raise Refused("확인하는 사이에 작업 상태가 바뀌었습니다. harness status로 다시 확인하세요.")
+
+    draft = check(slug, tid, project, task).get("isDraft")
+    unchanged()
+    if draft:
+        github.ready(project["repo"], task["pr"])
+    try:
+        if draft:  # 초안을 풀면 CI가 새로 돌고 등급이 바뀔 수 있다
+            settle()
+            check(slug, tid, project, task)
+            unchanged()
+        github.merge(project["repo"], task["pr"], v["head"])
+    except HarnessError as e:
+        raise type(e)(f"{e}" + (f"\nPR #{task['pr']}은 초안에서 준비 상태로 바뀐 채 열려 있습니다." if draft else "")) from None
     after = github.pull_request(project["repo"], task["pr"])
     if after["state"] != "MERGED":
         raise Refused(f"병합을 요청했지만 아직 병합되지 않았습니다: {after['state']}. GitHub에서 PR #{task['pr']}을 확인하세요.")
