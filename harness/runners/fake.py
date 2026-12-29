@@ -56,6 +56,13 @@ class FakeRunner(Runner):
                 return f.stem
         return None
 
+    def close_idle(self, path):
+        f = self._dir() / "busy"
+        return f.read_text(encoding="utf-8").split() if f.exists() else []
+
+    def remote(self, machine, repos, commands):
+        raise HarnessError("연결된 기기가 아닙니다.")
+
     def remove(self, repo, path):
         if run_git(path, "status", "--porcelain").stdout.strip():
             raise HarnessError("커밋하지 않은 변경이 있습니다.")

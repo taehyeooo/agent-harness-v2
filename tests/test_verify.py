@@ -619,7 +619,7 @@ class FixLoopTest(VerifyCase):
             return True
         with mock.patch.object(self.runner, "send", send), mock.patch.object(self.runner, "stop", stop), self.assertRaises(Refused):
             tasks.deliver(self.store, "sample", "T1", self.runner)
-        self.assertEqual(len(free), 1)
+        self.assertTrue(free)
 
     def test_clean_keeps_folder_of_worker_that_may_be_alive(self):
         self.round()

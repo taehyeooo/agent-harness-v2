@@ -402,6 +402,9 @@ class FinishTest(TaskCase):
         path = self.worker()["path"]
         tasks.cancel(self.store, "sample", "T1", self.runner, "필요 없어짐")
         self.assertEqual(self.task()["status"], "cancelled")
+        self.assertTrue(Path(path).exists())  # 폴더는 사용자가 지우라고 할 때 지운다
+        self.assertEqual(self.runner.status(self.worker()["handle"]), "failed")
+        self.ok("task", "clean", "sample", "T1")
         self.assertFalse(Path(path).exists())
         self.assertEqual(config.workers(), {})
 
@@ -434,10 +437,11 @@ class FinishTest(TaskCase):
         path = Path(self.worker()["path"])
         with self.pr():
             pass
-        notes = tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        code, out, _ = self.cli("task", "clean", "sample", "T1")
+        self.assertEqual(code, 1)
+        self.assertIn("올리지 않은 커밋", out)
         self.assertTrue(path.exists())
-        self.assertTrue(any("올리지 않은 커밋" in n for n in notes))
-        self.assertEqual(self.cli("task", "clean", "sample", "T1")[0], 1)
         git(path, "reset", "-q", "--hard", "main")
         self.ok("task", "clean", "sample", "T1")
         self.assertFalse(path.exists())
@@ -449,7 +453,8 @@ class FinishTest(TaskCase):
             self.start("T2")
         path = Path(self.worker("T2")["path"])
         self.assertTrue(path.exists())
-        self.assertEqual(tasks.cancel(self.store, "sample", "T2", self.runner, "그만"), [])
+        tasks.cancel(self.store, "sample", "T2", self.runner, "그만")
+        self.assertEqual(tasks.clean(self.store, "sample", "T2", self.runner), [])
         self.assertFalse(path.exists())
 
     def test_replaced_report_is_not_lost(self):
@@ -459,8 +464,8 @@ class FinishTest(TaskCase):
         folder = Path(self.worker(tid)["path"])
         (folder / ".harness/report.md").write_text("쓰던 보고서", encoding="utf-8")
         self.start(tid, replace=True)
-        notes = tasks.cancel(self.store, "sample", tid, self.runner, "그만")
-        self.assertIn("보고서", notes[0])
+        tasks.cancel(self.store, "sample", tid, self.runner, "그만")
+        self.assertIn("보고서", tasks.clean(self.store, "sample", tid, self.runner)[0])
         self.assertTrue(folder.exists())
 
     def test_cancel_with_gone(self):
@@ -497,6 +502,7 @@ class ReportKindTest(TaskCase):
         with self.assertRaises(Refused):
             tasks.finish(self.store, "sample", "T1", self.runner)
         report.write_text("쓰던 보고서", encoding="utf-8")
-        notes = tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        notes = tasks.clean(self.store, "sample", "T1", self.runner)
         self.assertTrue(report.exists())
         self.assertTrue(any("보고서" in n for n in notes))
