@@ -152,8 +152,8 @@ def cmd_task_retry(a):
 
 
 def cmd_task_merge(a):
-    v = merge.merge(config.open_store(), a.slug, a.id, a.ticket)
-    print(f"병합했습니다: {a.id} {risk.MARKS[v['grade']]} 커밋 {v['head'][:7]}\n다음: harness task done {a.slug} {a.id}")
+    v, note = merge.merge(config.open_store(), a.slug, a.id, a.ticket)
+    print(f"병합했습니다: {a.id} {risk.MARKS[v['grade']]} 커밋 {v['head'][:7]}\n{note}\n다음: harness task done {a.slug} {a.id}")
 
 
 def cmd_task_done(a):
@@ -443,7 +443,7 @@ def build_parser():
     p.add_argument("--pr", type=int, metavar="번호")
     p.add_argument("--gone", action="store_true", help="워커가 끝났다는 것을 직접 확인했다")
     task_command("retry", cmd_task_retry, "검증에서 나온 문제를 같은 워커에 보낸다")
-    p = task_command("merge", cmd_task_merge, "사용자가 켠 프로젝트에서, 검증이 판정한 커밋 그대로 병합한다")
+    p = task_command("merge", cmd_task_merge, "사용자가 켠 프로젝트에서, 검증이 판정한 커밋 그대로 병합하고 GitHub의 작업 브랜치를 지운다")
     p.add_argument("--ticket", help="실행 전 검사가 넣는 허가. 직접 적지 않는다")
     p = task_command("done", cmd_task_done, "병합된 커밋을 확인하고 마무리한다")
     p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
