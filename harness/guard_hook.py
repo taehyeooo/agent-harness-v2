@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -355,10 +356,32 @@ def missing(slug):
     return [f for f in folders(slug) if not has(f)]
 
 
+def ready(exe, seconds=60, wait=3):
+    """설치된 harness가 실제로 실행될 때까지 다시 부르고, 몇 번째에 됐는지 돌려준다.
+
+    윈도우의 스마트 앱 컨트롤은 방금 설치한 실행 파일의 첫 실행을 막을 때가 있다. 조금 뒤 다시 부르면 풀린다.
+    """
+    end, tries = time.monotonic() + seconds, 0
+    while True:
+        tries += 1
+        try:
+            r = subprocess.run([str(exe), "--version"], capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=20)
+            if not r.returncode and r.stdout.strip():
+                return tries
+            why = f"종료 코드 {r.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            why = str(e)
+        if time.monotonic() + wait > end:
+            raise HarnessError(f"설치된 harness가 실행되지 않습니다: {exe}\n{why}")
+        time.sleep(wait)
+
+
 def prepare(slug, folder):
-    """워커의 작업 폴더에 훅을 넣는다. 세션을 띄우기 전에 부른다."""
+    """워커의 작업 폴더에 훅을 넣고, 훅이 부를 harness가 도는지 확인한다. 세션을 띄우기 전에 부른다."""
     if enabled(slug):
-        write_hook(folder, config.load()["guard_command"])
+        exe = config.load()["guard_command"]
+        write_hook(folder, exe)
+        ready(exe)
 
 
 def overlaps(folder):

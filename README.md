@@ -29,10 +29,10 @@ v1은 2026년 11월 9일부터 실제 서비스 9개를 관리하고 있다.
 
 ## 써 보기
 
-파이썬 3.11 이상과 git이 필요하다. 외부 패키지는 쓰지 않는다.
+파이썬 3.11 이상, git, pipx가 필요하다. 외부 패키지는 쓰지 않는다.
 
 ```sh
-python3 -m pip install .
+python3 tools/install.py
 harness init --state-dir <빈 폴더나 빈 비공개 레포를 복제한 폴더>
 harness doctor
 harness project add sample --repo owner/sample --test-command "npm test"
