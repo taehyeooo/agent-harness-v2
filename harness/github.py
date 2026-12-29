@@ -38,11 +38,11 @@ def ready(repo, number):
     gh("pr", "ready", str(number), "-R", repo)
 
 
-def merge(repo, number, head):
-    """PR의 끝이 head일 때만 병합한다. 그사이 커밋이 올라오면 GitHub이 거절한다."""
+def merge(repo, number, head, body):
+    """PR의 끝이 head일 때만 병합한다. 그사이 커밋이 올라오면 GitHub이 거절한다. body는 병합 커밋의 본문이고 제목은 GitHub이 정한다."""
     if len(head) != 40:
         raise HarnessError(f"커밋 번호 전체가 필요합니다: {head}")
-    gh("pr", "merge", str(number), "-R", repo, "--merge", "--match-head-commit", head)
+    gh("pr", "merge", str(number), "-R", repo, "--merge", "--match-head-commit", head, "--body", body)
 
 
 BRANCH = """query($owner: String!, $name: String!, $branch: String!, $ref: String!) { repository(owner: $owner, name: $name) {
