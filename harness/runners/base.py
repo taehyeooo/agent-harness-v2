@@ -30,5 +30,13 @@ class Runner(ABC):
         """그 폴더에서 돌고 있는 세션의 handle. 없으면 None."""
 
     @abstractmethod
+    def close_idle(self, path):
+        """그 폴더의 터미널 가운데 아무것도 돌지 않는 것만 닫고, 남긴 것의 이름을 돌려준다."""
+
+    @abstractmethod
+    def remote(self, machine, repos, commands):
+        """다른 기기의 터미널에서 명령을 차례로 부르고 화면에 나온 글을 돌려준다. repos는 터미널을 열 레포 후보다."""
+
+    @abstractmethod
     def remove(self, repo, path):
         """작업 폴더를 지우고 브랜치는 남긴다. 커밋하지 않은 변경이 있으면 오류를 낸다."""

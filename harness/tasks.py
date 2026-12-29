@@ -22,6 +22,7 @@ LIVE = {"starting", "running"}
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_.#+-]*")
 FIELDS = {"title": str, "goal": str, "kind": str, "constraints": list, "owned_paths": list, "measures": list,
           "references": list, "scenarios": list, "no_scenario_reason": str, "agent": str, "branch": str}
+PRIVATE = re.compile(r"\.env.*|.*\.(pem|key|p8|p12|jks|keystore)", re.I)
 
 
 def now():
@@ -378,10 +379,29 @@ def end_session(w, runner):
         return False
 
 
-def open_runs(slug, task):
-    """세션이 남아 있을 수 있는 실행. 답을 보내다가 꺼지면 끝났다고 적혀 있어도 세션은 다시 일하고 있다."""
+def open_runs(slug, task, here=False):
+    """세션이 남아 있을 수 있는 실행. 답을 보내다가 꺼지면 끝났다고 적혀 있어도 세션은 다시 일하고 있다. here면 이 기기의 것만이다."""
     known = config.workers()
-    return [r for r in task["runs"] if r["state"] in LIVE or key(slug, task["id"], r) in known]
+    return [r for r in task["runs"] if (r["state"] in LIVE or key(slug, task["id"], r) in known) and not (here and r["machine"] != config.machine())]
+
+
+def orphans(slug, task):
+    """이 작업이 만들었지만 기록에 없는 작업 폴더. 시작하다 실패하면 남는다. 이름과 브랜치가 모두 하네스가 지은 모양일 때만이다."""
+    try:
+        repo = config.local_path(slug)
+    except Refused:
+        return []
+    name, found, path = f"{slug}-{task['id'].lower()}", [], None
+    known = {Path(w["path"]).resolve() for w in config.workers().values() if w["path"]}
+    for line in run_git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[9:])
+        elif line.startswith("branch refs/heads/") and path.is_dir() and path.resolve() not in {*known, Path(repo).resolve()}:
+            branch = line[18:]
+            if (re.fullmatch(rf"{re.escape(name)}(-\d+)?", path.name) and re.fullmatch(rf"{re.escape(task['branch'])}(-\d+)?", branch)
+                    or re.fullmatch(rf"{re.escape(name)}-run-\d+(-\d+)?", path.name) and re.fullmatch(rf"verify/{re.escape(name)}-run-\d+(-\d+)?", branch)):
+                found.append(str(path))
+    return found
 
 
 def branch_folder(repo, branch):
@@ -483,7 +503,9 @@ def launch(store, slug, task, run, runner, text, folder, extra=None):
                 if run["role"] == "implement":  # 폴더는 새 워커가 이어 쓴다. 검증 폴더는 따로라 기록을 남겨 두고 나중에 지운다
                     config.drop_worker(k)
                 raise
-            notes = clean_up(store, slug, task, runner)  # 그만둔 쪽은 이 폴더를 몰랐다
+            # 그만둔 쪽은 이 폴더를 몰랐다. 방금 만든 폴더만 지우고, 이어 쓰던 폴더는 그만둔 작업이면 남긴다
+            fresh = run["role"] == "verify" or sum(r["role"] == "implement" for r in task["runs"]) == 1
+            notes = clean_up(store, slug, task, runner, role=run["role"], folders=fresh or task["status"] != "cancelled")
             raise Refused("\n".join([str(e), *notes])) from e
         raise HarnessError(f"워커를 시작하지 못했습니다. 작업 폴더는 다음 시작 때 이어 씁니다.\n{e}") from e
 
@@ -639,10 +661,24 @@ def finish(store, slug, tid, runner, pr=None, gone=False):
         tx.write(rel(slug, tid), task)
 
 
+def private_files(repo, path):
+    """git이 무시하는 설정과 열쇠 파일 가운데 원본 레포 폴더에 같은 내용이 없는 것. 지우면 되찾을 수 없다."""
+    found = []
+    for line in run_git(path, "status", "--porcelain", "-z", "--ignored").stdout.split("\0"):
+        name = line[3:]
+        if line.startswith("!! ") and PRIVATE.fullmatch(PurePosixPath(name).name) and (f := Path(path, name)).is_file():
+            same = Path(repo, name)
+            if not same.is_file() or same.read_bytes() != f.read_bytes():
+                found.append(name)
+    return found
+
+
 def unsaved(store, slug, task, path):
     """이 폴더를 지우면 사라지거나 찾기 어려워지는 것."""
-    if run_git(path, "status", "--porcelain").stdout.strip():
+    if run_git(path, "status", "--porcelain", "-unormal").stdout.strip():
         return "커밋하지 않은 변경이"
+    if found := private_files(config.local_path(slug), path):
+        return f"원본 폴더에 없는 설정 파일({', '.join(found)})이"
     known = [projects.get(store, slug)["base_branch"], *filter(None, [task["head"]])]  # head는 GitHub에서 확인한 커밋이다
     known = [c for c in known if not run_git(path, "rev-parse", "-q", "--verify", f"{c}^{{commit}}", check=False).returncode]
     if run_git(path, "rev-list", "-n1", "HEAD", "--not", "--remotes", *known).stdout.strip():
@@ -654,13 +690,56 @@ def unsaved(store, slug, task, path):
     return None
 
 
-def clean(store, slug, tid, runner, gone=False):
-    """닫힌 작업의 세션을 멈추고 폴더를 정리한다. 하지 못한 것은 이유를 돌려준다."""
+def merged(repo, head, project, task):
+    """이 커밋까지 모두 기준 브랜치나 병합된 PR에 들어갔는지."""
+    known = [base_ref(repo, project["base_branch"]), *filter(None, [task["head"]])]
+    return any(not run_git(repo, "merge-base", "--is-ancestor", head, c, check=False).returncode for c in known)
+
+
+def remove_folder(store, slug, task, runner, path):
+    """작업 폴더를 지운다. 남겨야 하면 그 이유를 돌려준다."""
+    try:
+        repo, project, branch = config.local_path(slug), projects.get(store, slug), run_git(path, "branch", "--show-current").stdout.strip()
+        head = run_git(path, "rev-parse", "HEAD").stdout.strip()
+        ended = task["status"] in ("done", "merged_unverified")
+        reason = unsaved(store, slug, task, path)
+        if not reason and ended and not merged(repo, head, project, task):
+            reason = "병합되지 않은 커밋이"
+        if reason:
+            left = close_terminals(runner, path)  # 폴더를 남겨도 빈 터미널은 쌓아 두지 않는다
+            return "\n".join(filter(None, [f"{reason} 있어 남겨 둡니다: {path}", left]))
+        if busy := runner.close_idle(path):
+            return f"무언가 돌고 있을 수 있는 터미널이 있어 남겨 둡니다: {path} ({', '.join(busy)})"
+        runner.remove(repo, path)
+        # 작업 브랜치는 병합된 것만 지운다
+        made = re.fullmatch(rf"verify/{re.escape(slug)}-{re.escape(task['id'].lower())}-run-\d+(-\d+)?", branch)
+        if made or ended and re.fullmatch(rf"{re.escape(task['branch'])}(-\d+)?", branch) and branch != project["base_branch"]:
+            if run_git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip() != head:
+                return f"확인하는 사이에 커밋이 생겨 브랜치를 남겨 둡니다: {branch}"
+            run_git(repo, "branch", "-D", branch, check=False)
+    except HarnessError as e:
+        return f"작업 폴더를 지우지 못했습니다: {path}: {e}"
+    return ""
+
+
+def halt(store, slug, tid, runner):
+    """이 기기에서 도는 세션만 멈춘다. 다른 기기에서 작업을 그만둘 때 쓴다. 기록은 부른 쪽이 고친다."""
+    task, notes = get(store, slug, tid), []
+    for run in open_runs(slug, task, here=True):
+        try:
+            stop_run(slug, tid, run, runner, False)
+        except Refused as e:
+            notes.append(f"{run['id']}: {e}")
+    return notes
+
+
+def clean(store, slug, tid, runner, gone=False, folders=True, cleaned=None):
+    """닫힌 작업의 이 기기에 있는 세션을 멈추고 폴더를 정리한다. 하지 못한 것은 이유를 돌려준다. folders가 거짓이면 터미널만 닫는다."""
     task = get(store, slug, tid)
     if task["status"] not in CLOSED:
         raise Refused("끝난 작업만 정리합니다.")
     notes, ended, alive = [], [], []
-    for run in open_runs(slug, task):
+    for run in open_runs(slug, task, here=True):
         try:
             stop_run(slug, tid, run, runner, gone)
             ended += [run["id"]] if run["state"] in LIVE else []
@@ -671,11 +750,26 @@ def clean(store, slug, tid, runner, gone=False):
         with edit(store, slug, tid, "세션 정리") as task:
             for run_id in ended:
                 find_run(task, run_id)["state"] = "failed"
-    return notes + clean_up(store, slug, task, runner, keep=alive)
+    notes += clean_up(store, slug, task, runner, keep=alive, folders=folders, cleaned=cleaned, stop=gone)
+    for path in orphans(slug, task):
+        if reason := remove_folder(store, slug, task, runner, path) if folders else close_terminals(runner, path):
+            notes.append(reason)
+        elif folders and cleaned is not None:
+            cleaned.append(path)
+    return notes
 
 
-def clean_up(store, slug, task, runner, role=None, keep=()):
-    """끝난 워커의 폴더를 정리한다. keep은 세션이 살아 있을 수 있는 실행이다. 지우지 못한 것은 이유를 돌려준다."""
+def close_terminals(runner, path):
+    """폴더는 두고 빈 터미널만 닫는다. 남긴 것이 있으면 이유를 돌려준다."""
+    try:
+        busy = runner.close_idle(path)
+    except HarnessError as e:
+        return f"터미널을 닫지 못했습니다: {path}: {e}"
+    return f"무언가 돌고 있을 수 있는 터미널은 닫지 않았습니다: {path} ({', '.join(busy)})" if busy else ""
+
+
+def clean_up(store, slug, task, runner, role=None, keep=(), folders=True, cleaned=None, stop=True):
+    """끝난 워커의 폴더를 정리한다. keep은 세션이 살아 있을 수 있는 실행이다. stop이 거짓이면 세션이 멈춘 것을 이미 확인했다. 지우지 못한 것은 이유를 돌려준다."""
     notes, done = [], set()
     for run in task["runs"]:
         if role not in (None, run["role"]) or run["machine"] != config.machine() or run["state"] in LIVE or run["id"] in keep:
@@ -685,38 +779,40 @@ def clean_up(store, slug, task, runner, role=None, keep=()):
         if not w:
             continue
         if w["path"] and w["path"] not in done and Path(w["path"]).is_dir():
-            if reason := unsaved(store, slug, task, w["path"]):
-                notes.append(f"{reason} 있어 남겨 둡니다: {w['path']}")
+            if stop:
+                end_session(w, runner)  # 끝난 워커의 터미널은 스스로 닫히지 않는다. 닫히지 않으면 아래에서 남긴다
+            if reason := remove_folder(store, slug, task, runner, w["path"]) if folders else close_terminals(runner, w["path"]):
+                notes.append(reason)
                 continue
-            repo, branch = config.local_path(slug), run_git(w["path"], "branch", "--show-current").stdout.strip()
-            try:
-                runner.remove(repo, w["path"])
-            except HarnessError as e:
-                notes.append(f"작업 폴더를 지우지 못했습니다: {w['path']}: {e}")
-                continue
-            if run["role"] == "verify" and branch.startswith("verify/"):
-                run_git(repo, "branch", "-D", branch, check=False)  # 올리지 않은 커밋이 없음을 위에서 확인했다
+            if not folders:
+                continue  # 나중에 정리할 수 있게 기록을 남긴다
+            if cleaned is not None:
+                cleaned.append(w["path"])
         done.add(w["path"])
         config.drop_worker(k)
     return notes
 
 
-def cancel(store, slug, tid, runner, reason, gone=False):
+def cancel(store, slug, tid, runner, reason, gone=False, stopped=()):
+    """작업을 그만둔다. stopped는 다른 기기에서 멈춘 것을 확인한 실행이다."""
     if not reason.strip():
         raise HarnessError("그만두는 이유를 적으세요.")
     task = get(store, slug, tid)
     if task["status"] in CLOSED:
         raise Refused(f"이미 끝난 작업입니다: {task['status']}. 남은 폴더는 harness task clean {slug} {tid}로 정리합니다.")
     for run in open_runs(slug, task):
-        stop_run(slug, tid, run, runner, gone)
+        if run["id"] not in stopped:
+            stop_run(slug, tid, run, runner, gone)
     with edit(store, slug, tid, "그만둠") as task:
         for run in task["runs"]:
             run["state"] = "failed" if run["state"] in LIVE else run["state"]
         move(store, slug, task, "cancelled", f"그만둠: {reason.strip()}")
-    return clean_up(store, slug, task, runner)
+    notes = clean(store, slug, tid, runner, gone, folders=False)
+    left = {w["path"] for r in task["runs"] if (w := config.workers().get(key(slug, tid, r))) and w["path"] and Path(w["path"]).is_dir()}
+    return notes + [f"작업 폴더는 남겨 두었습니다: {p}. 지우려면 harness task clean {slug} {tid}" for p in sorted(left)]
 
 
-def done(store, slug, tid, runner, gone=False):
+def done(store, slug, tid, runner, gone=False, cleaned=None):
     """병합된 커밋이 판정한 커밋인지 확인하고 닫는다. (새 상태, 안내)를 돌려준다."""
     project, task = projects.get(store, slug), get(store, slug, tid)
     if task["status"] in CLOSED:
@@ -747,4 +843,4 @@ def done(store, slug, tid, runner, gone=False):
             raise Refused("아직 병합되지 않았습니다. 병합은 사용자가 합니다.")
     if task["status"] not in CLOSED:
         return task["status"], []
-    return task["status"], clean(store, slug, tid, runner, gone)
+    return task["status"], clean(store, slug, tid, runner, gone, cleaned=cleaned)

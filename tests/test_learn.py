@@ -311,6 +311,9 @@ class CheckTest(VerifyCase):
         path = Path(self.worker()["path"])
         (path / "left.txt").write_text("x", encoding="utf-8")
         tasks.cancel(self.store, "sample", "T1", self.runner, "그만")
+        self.assertEqual(self.names("folders"), [])  # 그만둔 작업의 폴더는 일부러 남긴다
+        with tasks.edit(self.store, "sample", "T1", "바꿈") as t:
+            t["status"] = "done"
         self.assertEqual(self.names("folders"), ["folders"])
 
     def test_network_failure_is_reported_not_hidden(self):

@@ -56,7 +56,7 @@ def waiting(store, runner):
 def folders(store, runner):
     """끝난 작업에 남은 작업 폴더."""
     for slug, t in tasks.all_tasks(store):
-        if t["status"] in tasks.CLOSED:
+        if t["status"] in tasks.CLOSED - {"cancelled"}:  # 그만둔 작업의 폴더는 일부러 남긴다
             for run in t["runs"]:
                 w = config.workers().get(tasks.key(slug, t["id"], run))
                 if w and w["path"] and Path(w["path"]).is_dir():

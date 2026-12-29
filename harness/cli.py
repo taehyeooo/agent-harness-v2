@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from harness import __version__, brief, checks, config, decisions, doctor, guard_hook, learn, merge, projects, report, runners, risk, tasks, verify
+from harness import __version__, brief, checks, config, decisions, doctor, guard_hook, learn, merge, projects, report, runners, risk, tasks, tidy, verify
 from harness.store import HarnessError, Refused, Store
 
 MARKS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌"}
@@ -131,13 +131,63 @@ def cmd_task_finish(a):
 
 
 def cmd_task_cancel(a):
-    print_notes(tasks.cancel(config.open_store(), a.slug, a.id, get_runner(), a.reason, a.gone))
-    print(f"작업을 그만뒀습니다: {a.id}")
+    store, runner = config.open_store(), get_runner()
+    task = tasks.get(store, a.slug, a.id)
+    away = [r for r in tasks.open_runs(a.slug, task) if r["machine"] != config.machine()] if task["status"] not in tasks.CLOSED and a.reason.strip() else []
+    if away:  # 다른 기기에서 도는 워커는 그 기기가 멈춘 것을 확인한 뒤에 그만둔다
+        machines = sorted({r["machine"] for r in away})
+        print(f"{', '.join(machines)} 기기의 워커를 멈춥니다.", flush=True)
+        if notes := tidy.elsewhere(store, runner, machines, [a.slug], [a.slug, a.id, "--stop"], []):
+            raise Refused("\n".join(["다른 기기의 워커를 멈추지 못해 그만두지 않았습니다.", *notes]))
+    print_notes(tasks.cancel(store, a.slug, a.id, runner, a.reason, a.gone, stopped={r["id"] for r in away}))
+    print(f"작업을 그만뒀습니다: {a.id}", flush=True)
+    tidy_elsewhere(store, runner, a, "--keep-folder")
+
+
+def tidy_elsewhere(store, runner, a, *more):
+    """다른 기기에서 돈 워커의 터미널과 폴더도 정리한다."""
+    if machines := tidy.others(tasks.get(store, a.slug, a.id)):
+        print(f"{', '.join(machines)} 기기의 터미널을 정리합니다.", flush=True)
+        cleaned = []
+        print_notes(tidy.elsewhere(store, runner, machines, [a.slug], [a.slug, a.id, *more, *(["--gone"] if a.gone else [])], cleaned))
+        print_cleaned(cleaned)
+
+
+def print_cleaned(cleaned):
+    for path in cleaned:
+        print(f"정리했습니다: {path}")
 
 
 def cmd_task_clean(a):
-    notes = tasks.clean(config.open_store(), a.slug, a.id, get_runner(), a.gone)
+    if a.stale == bool(a.id):
+        raise HarnessError("작업 번호와 --stale 중 하나를 적으세요.")
+    if not a.stale and not a.slug:
+        raise HarnessError("프로젝트와 작업 번호를 적으세요.")
+    if a.stale and (a.gone or a.stop):
+        raise HarnessError("--gone과 --stop은 작업 하나에만 씁니다. 작업 번호를 적으세요.")
+    store, runner, cleaned = config.open_store(), get_runner(), []
+    try:
+        if a.stop:
+            notes = tasks.halt(store, a.slug, a.id, runner)
+        elif a.stale:
+            notes = tidy.stale(store, runner, a.slug, cleaned, folders=not a.keep_folder)
+        else:
+            notes = tasks.clean(store, a.slug, a.id, runner, a.gone, folders=not a.keep_folder, cleaned=cleaned)
+    except HarnessError as e:
+        if not a.report:
+            raise
+        notes = [str(e)]
+    if not a.here and not a.stop:
+        found = [(s, t) for s, t in tasks.all_tasks(store) if t["status"] in tasks.CLOSED and a.slug in (None, s) and a.id in (None, t["id"])]
+        args = [*filter(None, [a.slug, a.id]), *(["--stale"] if a.stale else []), *(["--keep-folder"] if a.keep_folder else []), *(["--gone"] if a.gone else [])]
+        notes += tidy.elsewhere(store, runner, tidy.others(*(t for _, t in found)), sorted({s for s, _ in found}), args, cleaned)
+    if a.report:
+        print(tidy.report(notes, cleaned))
+        return 0
+    print_cleaned(cleaned)
     print_notes(notes)
+    if not cleaned and not notes:
+        print("정리할 것이 없습니다.")
     return int(bool(notes))
 
 
@@ -157,10 +207,14 @@ def cmd_task_merge(a):
 
 
 def cmd_task_done(a):
-    status, notes = tasks.done(config.open_store(), a.slug, a.id, get_runner(), a.gone)
+    store, runner, cleaned = config.open_store(), get_runner(), []
+    status, notes = tasks.done(store, a.slug, a.id, runner, a.gone, cleaned)
+    print_cleaned(cleaned)
     print_notes(notes)
     print({"done": f"작업을 마쳤습니다: {a.id}", "merged_unverified": f"검증 없이 병합된 작업입니다: {a.id}. 사후 검증을 권합니다.",
-           "verifying": f"판정 뒤 커밋이 바뀌어 다시 검증해야 합니다. 다음: harness verify start {a.slug} {a.id}"}[status])
+           "verifying": f"판정 뒤 커밋이 바뀌어 다시 검증해야 합니다. 다음: harness verify start {a.slug} {a.id}"}[status], flush=True)
+    if status in tasks.CLOSED:
+        tidy_elsewhere(store, runner, a)
 
 
 def cmd_verify_start(a):
@@ -452,7 +506,14 @@ def build_parser():
     p = task_command("cancel", cmd_task_cancel, "작업을 그만두고 정리한다")
     p.add_argument("--reason", required=True, metavar="이유")
     p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
-    p = task_command("clean", cmd_task_clean, "끝난 작업에 남은 작업 폴더를 정리한다")
+    p = command(group, "clean", cmd_task_clean, "끝난 작업에 남은 터미널과 작업 폴더를 정리한다")
+    p.add_argument("slug", nargs="?", metavar="프로젝트")
+    p.add_argument("id", nargs="?", metavar="작업")
+    p.add_argument("--stale", action="store_true", help="끝난 작업에 딸린 것을 모두 찾아 정리한다. 프로젝트를 적으면 그 프로젝트만이다")
+    p.add_argument("--keep-folder", action="store_true", help="터미널만 닫고 폴더는 남긴다")
+    p.add_argument("--here", action="store_true", help="이 기기만 정리한다")
+    p.add_argument("--stop", action="store_true", help="아직 끝나지 않은 작업의 이 기기 세션만 멈춘다. 다른 기기의 task cancel이 부른다")
+    p.add_argument("--report", action="store_true", help="다른 기기의 하네스가 읽을 모양으로 답한다")
     p.add_argument("--gone", action="store_true", help="워커가 없다는 것을 직접 확인했다")
     task_command("resume", cmd_task_resume, "답을 받은 작업을 이어 간다")
 
