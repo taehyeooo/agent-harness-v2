@@ -152,8 +152,8 @@ def cmd_task_retry(a):
 
 
 def cmd_task_merge(a):
-    v = merge.merge(config.open_store(), a.slug, a.id, a.ticket)
-    print(f"병합했습니다: {a.id} {risk.MARKS[v['grade']]} 커밋 {v['head'][:7]}\n다음: harness task done {a.slug} {a.id}")
+    v, note = merge.merge(config.open_store(), a.slug, a.id, a.ticket)
+    print(f"병합했습니다: {a.id} {risk.MARKS[v['grade']]} 커밋 {v['head'][:7]}\n{note}\n다음: harness task done {a.slug} {a.id}")
 
 
 def cmd_task_done(a):

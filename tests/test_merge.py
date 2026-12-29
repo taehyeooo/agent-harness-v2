@@ -104,7 +104,7 @@ class MergeTest(VerifyCase):
     def wait(self):
         self.calls.append(("-", "wait"))
 
-    def merge(self, after="MERGED", ticket="allow", ci=None, ran=True, ready=None, **info):
+    def merge(self, after="MERGED", ticket="allow", ci=None, ran=True, ready=None, left="", **info):
         """(부른 gh 명령들). 거절하면 Refused가 난다."""
         ticket = ticket and give(ticket)
         t = self.task()
@@ -114,8 +114,9 @@ class MergeTest(VerifyCase):
         looks = [now, {**now, **(ready or {})}] if now["isDraft"] else [now]
         with mock.patch.object(github, "pull_request", side_effect=[*looks, {**now, "state": after}]), mock.patch.object(merge, "settle", side_effect=self.wait), \
                 mock.patch.object(github, "ci", side_effect=[(c, ran) for c in ci] if ci else None, return_value=([("test", "SUCCESS")], ran)), \
-                mock.patch.object(github, "gh", side_effect=lambda *a: self.calls.append(a)):
-            merge.merge(self.store, "sample", "T1", ticket)
+                mock.patch.object(github, "gh", side_effect=lambda *a: self.calls.append(a)), \
+                mock.patch.object(github, "delete_branch", side_effect=[left or ""] if not isinstance(left, Exception) else left) as self.deleted:
+            self.note = merge.merge(self.store, "sample", "T1", ticket)[1]
         self.steps = [c[1] for c in self.calls]
         return [c for c in self.calls if c[1] != "wait"]
 
@@ -142,8 +143,11 @@ class MergeTest(VerifyCase):
         value = give()
         now = {"number": 12, "state": "OPEN", "headRefName": self.task()["branch"], "baseRefName": "main", "headRefOid": HEAD, "labels": []}
         with mock.patch.object(github, "pull_request", side_effect=[now, {**now, "state": "MERGED"}]), mock.patch.object(github, "gh"), \
-                mock.patch.object(github, "ci", return_value=([("test", "SUCCESS")], True)):
-            self.assertIn("harness task done sample T1", self.ok("task", "merge", "sample", "T1", "--ticket", value))
+                mock.patch.object(github, "ci", return_value=([("test", "SUCCESS")], True)), \
+                mock.patch.object(github, "delete_branch", return_value=""):
+            out = self.ok("task", "merge", "sample", "T1", "--ticket", value)
+        self.assertIn("harness task done sample T1", out)
+        self.assertIn("GitHub에서 지웠습니다", out)
 
     def test_other_commit_is_refused(self):
         self.allow()
@@ -177,6 +181,26 @@ class MergeTest(VerifyCase):
         self.allow()
         with self.assertRaisesRegex(Refused, "아직 병합되지"):
             self.merge(after="OPEN")
+
+    def test_deletes_the_merged_branch(self):
+        self.allow()
+        self.merge()
+        self.deleted.assert_called_once_with("owner/sample", self.task()["branch"], HEAD)
+        self.assertIn("지웠습니다", self.note)
+        for left in ("열린 PR #13", HarnessError("권한이 없습니다")):  # 병합은 끝났으므로 오류가 아니다
+            self.merge(left=left)
+            self.assertRegex(self.note, "남겨 두었습니다.*(#13|권한)")
+        with self.assertRaises(Refused):
+            self.merge(after="OPEN")
+        self.deleted.assert_not_called()
+
+    def test_long_lived_branches_stay(self):
+        with mock.patch.object(github, "delete_branch", return_value="") as delete:
+            for name in ("main", "Develop", "release/1.2"):
+                self.assertIn("계속 쓰는", merge.clean("o/r", name, HEAD))
+            delete.assert_not_called()
+            merge.clean("o/r", "fix/release-note", HEAD)
+            delete.assert_called_once()
 
     def test_needs_a_fresh_ticket_every_time(self):
         self.allow()
@@ -324,6 +348,28 @@ class SettleTest(unittest.TestCase):
         with mock.patch.object(merge, "time") as clock:
             merge.settle()
         clock.sleep.assert_called_once_with(merge.SETTLE)
+
+
+class DeleteBranchTest(unittest.TestCase):
+    def delete(self, tip=HEAD, stacked=(), other=()):
+        prs = lambda numbers: {"nodes": [{"number": n} for n in numbers]}
+        answer = {"id": "R1", "ref": tip and {"target": {"oid": tip}}, "stacked": prs(stacked), "other": prs(other)}
+        with mock.patch.object(github, "gh", side_effect=[json.dumps({"data": {"repository": answer}}), "{}"]) as gh:
+            why = github.delete_branch("o/r", "fix/#1", HEAD)
+        self.sent = [c.args for c in gh.call_args_list[1:]]
+        return why
+
+    def test_deletes_only_at_the_merged_commit(self):
+        self.assertEqual(self.delete(), "")
+        [sent] = self.sent
+        for word in ("repo=R1", "ref=refs/heads/fix/#1", f"head={HEAD}"):
+            self.assertIn(word, sent)
+        self.assertIn("beforeOid: $head", " ".join(sent))
+
+    def test_leaves_the_branch(self):
+        for text, kw in (("올라온 커밋", {"tip": "b" * 40}), ("#13", {"stacked": [13]}), ("#14", {"other": [14]}), ("^$", {"tip": None})):
+            self.assertRegex(self.delete(**kw), text)
+            self.assertEqual(self.sent, [])
 
 
 class CiTest(unittest.TestCase):

@@ -10,6 +10,7 @@ from harness.store import HarnessError, Refused
 ALLOWED = ("green", "orange")
 CI_PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")  # GitHub 필수 검사와 같은 기준이다
 CI_WAITING = ("PENDING", "EXPECTED")
+KEEP = {"main", "master", "develop", "dev", "staging", "production", "release"}  # 병합한 뒤에도 계속 쓰는 브랜치 이름
 SETTLE = 15  # 초안을 푼 뒤 새로 도는 CI가 GitHub에 나타날 때까지 기다리는 초
 AUTO, ASK = "auto", "ask"  # ask는 병합이 곧 운영 배포인 레포다. 실행 전 검사가 병합마다 묻는다
 
@@ -88,8 +89,17 @@ def check(slug, tid, project, task):
     return info
 
 
+def clean(repo, branch, head):
+    """병합한 브랜치를 GitHub에서 지우고 안내를 돌려준다. 병합은 끝났으므로 지우지 못해도 오류를 내지 않는다."""
+    try:
+        why = "계속 쓰는 브랜치로 보입니다." if branch.split("/")[0].lower() in KEEP else github.delete_branch(repo, branch, head)
+    except HarnessError as e:
+        why = str(e)
+    return f"병합한 브랜치를 남겨 두었습니다: {branch}. {why}" if why else f"병합한 브랜치를 GitHub에서 지웠습니다: {branch}"
+
+
 def merge(store, slug, tid, ticket=None):
-    """병합하고 판정을 돌려준다. 조건에 하나라도 맞지 않으면 병합하지 않는다."""
+    """병합하고 (판정, 브랜치 안내)를 돌려준다. 조건에 하나라도 맞지 않으면 병합하지 않는다."""
     how, (given, made) = mode(slug), guard_hook.take_ticket(slug, tid, ticket)
     if not how:
         raise Refused(f"매니저의 병합이 꺼져 있습니다. 병합은 사용자가 합니다. 켜려면 사용자가 터미널에서 harness guard allow-merge {slug} --no-deploys. 병합하면 운영에 배포되는 레포면 --deploys")
@@ -125,4 +135,4 @@ def merge(store, slug, tid, ticket=None):
     after = github.pull_request(project["repo"], task["pr"])
     if after["state"] != "MERGED":
         raise Refused(f"병합을 요청했지만 아직 병합되지 않았습니다: {after['state']}. GitHub에서 PR #{task['pr']}을 확인하세요.")
-    return v
+    return v, clean(project["repo"], task["branch"], v["head"])
