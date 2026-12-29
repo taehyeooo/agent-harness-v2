@@ -241,6 +241,8 @@ def cmd_guard_stats(a):
         print(f"  {text} {s[name]}번 {s[name] / s['total']:.1%}")
     for rule, n in s["rules"].most_common():
         print(f"    {rule} {n}번")
+    if s["merged"] or s["unconfirmed"]:
+        print(f"매니저의 병합 {s['merged']}번" + (f", 결과를 확인하지 못한 병합 {s['unconfirmed']}번" if s["unconfirmed"] else ""))
 
 
 def cmd_decision_ask(a):

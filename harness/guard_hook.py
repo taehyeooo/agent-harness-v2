@@ -18,6 +18,7 @@ HELP = "검사가 고장 났다면 사용자가 터미널에서 harness guard un
 SETTINGS = ".claude/settings.local.json"
 TIMEOUT = 30
 MERGE = re.compile(r"(\s*(?:[\w.~:-]*(?:/[\w.~-]+)*/)?harness(?:\.exe)?[ \t]+task[ \t]+merge[ \t]+([\w-][\w.-]*)[ \t]+(T\d+))(\s*(?:2>&1\s*)?)")
+MERGED = ("merged", "unconfirmed")  # 매니저의 병합 결과. 도구 호출이 아니다
 TICKET_SECONDS = 24 * 3600  # 확인 창에 늦게 답할 수 있다. 다른 조건은 병합할 때 다시 본다
 CUT = 400
 NAMES = r"[\w-]{0,40}(?:token|secret|passw(?:or)?d|pass|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|cookie|authorization)[\w-]{0,40}"
@@ -145,9 +146,10 @@ def records():
 
 
 def stats():
-    rows = records()
-    verdicts = Counter(r["verdict"] for r in rows)
-    return {"total": len(rows), **{v: verdicts[v] for v in ("allow", "ask", "deny", "pass", "error")},
+    found = records()
+    rows = [r for r in found if r["verdict"] not in MERGED]
+    verdicts = Counter(r["verdict"] for r in found)
+    return {"total": len(rows), **{v: verdicts[v] for v in ("allow", "ask", "deny", "pass", "error", *MERGED)},
             "rules": Counter(r["rule"] for r in rows if r.get("rule")), "since": rows[0]["at"] if rows else None}
 
 
@@ -179,7 +181,7 @@ def run(stream, codex=False):
             if command := give_ticket(given["command"], verdict):
                 result["hookSpecificOutput"]["updatedInput"] = {**given, "command": command}
         text = str(given.get("command") or given.get("file_path") or given.get("path") or "")
-        if verdict == "allow" and given.get("command"):
+        if verdict == "allow" and given.get("command") and not MERGE.fullmatch(text):  # 병합은 어느 작업인지 남긴다
             text = guard.outline(text)  # 허용한 명령은 이름만 남긴다
         row = {"at": at, "who": "worker" if ctx.worker else "manager", "project": slug, "tool": tool, "verdict": verdict, "rule": rule,
                "text": mask(text)[:120]}

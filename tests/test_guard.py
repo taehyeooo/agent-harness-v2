@@ -592,6 +592,11 @@ class HookTest(TempCase):
         stats = json.loads(self.ok("guard", "stats", "--json"))
         self.assertEqual((stats["total"], stats["ask"], stats["deny"]), (5, 1, 1))
 
+    def test_merge_keeps_the_task_in_the_log(self):
+        for c in ("harness task merge sample T1", "harness task start sample T1"):
+            self.hook(c)
+        self.assertEqual([x["text"] for x in guard_hook.records()], ["harness task merge sample T1", "harness task"])
+
     def test_log_failure_does_not_block(self):
         log = config.config_dir() / "log"
         log.write_text("파일", encoding="utf-8")
