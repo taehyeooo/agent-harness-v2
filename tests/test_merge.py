@@ -101,7 +101,7 @@ class MergeTest(VerifyCase):
             if t["verdict"]:
                 t["verdict"].update(verdict or {})
 
-    def wait(self, seconds):
+    def wait(self):
         self.calls.append(("-", "wait"))
 
     def merge(self, after="MERGED", ticket="allow", ci=None, ran=True, ready=None, **info):
@@ -112,7 +112,7 @@ class MergeTest(VerifyCase):
                "labels": [], "isDraft": True, **info}
         self.calls = []
         looks = [now, {**now, **(ready or {})}] if now["isDraft"] else [now]
-        with mock.patch.object(github, "pull_request", side_effect=[*looks, {**now, "state": after}]), mock.patch.object(merge.time, "sleep", side_effect=self.wait), \
+        with mock.patch.object(github, "pull_request", side_effect=[*looks, {**now, "state": after}]), mock.patch.object(merge, "settle", side_effect=self.wait), \
                 mock.patch.object(github, "ci", side_effect=[(c, ran) for c in ci] if ci else None, return_value=([("test", "SUCCESS")], ran)), \
                 mock.patch.object(github, "gh", side_effect=lambda *a: self.calls.append(a)):
             merge.merge(self.store, "sample", "T1", ticket)
@@ -261,7 +261,7 @@ class MergeTest(VerifyCase):
             self.assertEqual([c[1] for c in self.calls], ["ready", "wait"])
         self.merge()
         self.assertEqual(self.steps, ["ready", "wait", "merge"])
-        with mock.patch.object(self, "wait", side_effect=lambda _: self.change(status="blocked")), self.assertRaisesRegex(Refused, "상태가 바뀌었습니다"):
+        with mock.patch.object(self, "wait", side_effect=lambda: self.change(status="blocked")), self.assertRaisesRegex(Refused, "상태가 바뀌었습니다"):
             self.merge()
         self.assertEqual([c[1] for c in self.calls], ["ready"])
 
@@ -317,6 +317,13 @@ class MergeTest(VerifyCase):
         with mock.patch.object(github, "gh") as gh, self.assertRaises(HarnessError):
             github.merge("o/r", 1, "abc1234")
         gh.assert_not_called()
+
+
+class SettleTest(unittest.TestCase):
+    def test_waits(self):
+        with mock.patch.object(merge, "time") as clock:
+            merge.settle()
+        clock.sleep.assert_called_once_with(merge.SETTLE)
 
 
 class CiTest(unittest.TestCase):

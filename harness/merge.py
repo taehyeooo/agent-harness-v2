@@ -56,6 +56,10 @@ def refusal(task):
     return ""
 
 
+def settle():
+    time.sleep(SETTLE)
+
+
 def ci_refusal(repo, number, head):
     """CI 때문에 병합할 수 없는 까닭. 없으면 빈 글이다."""
     found, ran = github.ci(repo, number, head)
@@ -112,7 +116,7 @@ def merge(store, slug, tid, ticket=None):
         github.ready(project["repo"], task["pr"])
     try:
         if draft:  # 초안을 풀면 CI가 새로 돌고 등급이 바뀔 수 있다
-            time.sleep(SETTLE)
+            settle()
             check(slug, tid, project, task)
             unchanged()
         github.merge(project["repo"], task["pr"], v["head"])
