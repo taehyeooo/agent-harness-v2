@@ -736,9 +736,10 @@ class InstallTest(HookTest):
         exe = self.tmp / "harness"
         exe.write_text("", encoding="utf-8")
         self.install(str(exe))
-        self.assertEqual(doctor.check_guard()[0], "ok")
-        (self.repo / ".claude/settings.local.json").write_text("{}", encoding="utf-8")
-        self.assertEqual(doctor.check_guard()[0], "fail")
+        with mock.patch.object(guard_hook, "ready"):
+            self.assertEqual(doctor.check_guard()[0], "ok")
+            (self.repo / ".claude/settings.local.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(doctor.check_guard()[0], "fail")
 
     def worker(self):
         folder = self.tmp / "work"

@@ -213,7 +213,7 @@ def executable():
     """세션이 부를 설치된 실행 파일. 개발 중인 폴더의 것은 쓰지 않는다."""
     home = Path(__file__).resolve().parent
     if not run_git(home, "rev-parse", "--show-toplevel", check=False).returncode:
-        raise Refused("개발 중인 폴더에서 실행했습니다. pipx install로 설치한 harness로 다시 하세요. 개발 중 실수가 모든 세션을 막는 일을 피합니다.")
+        raise Refused("개발 중인 폴더에서 실행했습니다. tools/install.py로 설치한 harness로 다시 하세요. 개발 중 실수가 모든 세션을 막는 일을 피합니다.")
     exe = Path(sys.executable).with_name("harness.exe" if os.name == "nt" else "harness")
     if not exe.is_file():
         raise Refused(f"설치된 실행 파일을 찾지 못했습니다: {exe}")
@@ -368,7 +368,9 @@ def ready(exe, seconds=60, wait=3):
             r = subprocess.run([str(exe), "--version"], capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=20)
             if not r.returncode and r.stdout.strip():
                 return tries
-            why = f"종료 코드 {r.returncode}"
+            why = f"종료 코드 {r.returncode} {(r.stderr or '').strip()[-300:]}"
+        except FileNotFoundError as e:  # 기다려도 생기지 않는다
+            raise HarnessError(f"설치된 harness가 없습니다: {exe}") from e
         except (OSError, subprocess.TimeoutExpired) as e:
             why = str(e)
         if time.monotonic() + wait > end:
@@ -376,12 +378,17 @@ def ready(exe, seconds=60, wait=3):
         time.sleep(wait)
 
 
-def prepare(slug, folder):
-    """워커의 작업 폴더에 훅을 넣고, 훅이 부를 harness가 도는지 확인한다. 세션을 띄우기 전에 부른다."""
+def check(slug):
+    """훅이 부를 harness가 도는지 확인한다. 돌지 않으면 세션의 도구가 모두 막힌다."""
     if enabled(slug):
-        exe = config.load()["guard_command"]
-        write_hook(folder, exe)
-        ready(exe)
+        ready(config.load()["guard_command"])
+
+
+def prepare(slug, folder):
+    """워커의 작업 폴더에 훅을 넣고 도는지 확인한다. 세션을 띄우거나 이어서 일을 맡기기 전에 부른다."""
+    if enabled(slug):
+        write_hook(folder, config.load()["guard_command"])
+        check(slug)
 
 
 def overlaps(folder):

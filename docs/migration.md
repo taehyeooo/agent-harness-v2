@@ -14,7 +14,7 @@
 | 번호 | 조건 | 확인하는 법 |
 |---|---|---|
 | 1 | v2의 PR이 순서대로 main에 병합됨 | 사용자가 병합한다 |
-| 2 | 병합된 main에서 설치함 | `pipx install`로 설치하고 `harness --version` |
+| 2 | 병합된 main에서 설치함 | `python3 tools/install.py`가 설치를 마쳤다고 알림 |
 | 3 | 기기 준비가 끝남 | `harness doctor`의 모든 항목이 통과 |
 | 4 | 연습 프로젝트가 병합과 마무리까지 끝남 | `harness report practice` |
 | 5 | 실행 전 검사를 연습 프로젝트와 이 레포에서 켜 봄 | 이 레포도 `harness project add`로 등록한다. 둘에 `harness guard install`, 하루 쓰고 `harness guard stats` |

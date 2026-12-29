@@ -84,8 +84,13 @@ def check_guard():
     log = config.config_dir() / "log"
     if log.exists() and not (log.is_dir() and os.access(log, os.W_OK)):
         return "warn", f"기록을 쓸 수 없습니다. 검사는 동작합니다: {log}"
-    if not Path(config.load().get("guard_command", "")).is_file():
+    exe = config.load().get("guard_command", "")
+    if not Path(exe).is_file():
         return "fail", "설치된 harness가 없어져 모든 도구 호출이 막힙니다. 다시 설치하거나 harness guard uninstall로 끄세요."
+    try:
+        guard_hook.ready(exe, seconds=0)
+    except HarnessError as e:
+        return "fail", f"훅이 부를 harness가 실행되지 않아 모든 도구 호출이 막힙니다. 방금 설치했으면 몇 초 뒤 다시 확인하세요. {e}"
     if lost := [f for slug in on for f in guard_hook.missing(slug)]:
         return "fail", "켜 두었는데 훅이 없는 폴더가 있습니다. harness guard install로 다시 넣으세요: " + ", ".join(lost)
     if broken := guard_hook.all_projects(config.load()["state_dir"])[1]:
