@@ -189,7 +189,7 @@ class MergeTest(VerifyCase):
         self.change({"grade": "red", "actions_grade": "red", "risk": {"score": 80, "grade": "red", "reasons": [[60, "민감한 코드: src/pay.py 외 1개"], [10, "바뀐\n줄 722줄"]]}})
         out = self.asked()
         self.assertEqual((out["permissionDecision"], out["permissionDecisionReason"]), (
-            "ask", "[하네스] sample PR #12 병합, 판정 🔴 80점, 커밋 aaaaaaa. 🔴인 이유: 민감한 코드: src/pay.py 외 1개, 바뀐 줄 722줄, 서비스 레포 Actions 등급 🔴"))
+            "ask", "[하네스] sample PR #12 병합, 판정 🔴 80점, 커밋 aaaaaaa. 🔴인 이유: 서비스 레포 Actions 등급 🔴, 민감한 코드: src/pay.py 외 1개, 바뀐 줄 722줄."))
         self.assertEqual(guard_hook.take_ticket("sample", "T1", out["updatedInput"]["command"].split()[-1])[0], "red")
         self.assertEqual(guard_hook.records()[-1]["rule"], "merge-red")
         self.assertNotIn("updatedInput", self.asked(command="cd /x && harness task merge sample T1"))
@@ -200,6 +200,34 @@ class MergeTest(VerifyCase):
         self.assertEqual(self.asked(folder=work)["permissionDecision"], "deny")
         self.allow("--deploys")
         self.assertRegex(self.asked()["permissionDecisionReason"], "PR #12 .*🔴 80점.*운영에 배포됩니다")
+
+    def test_window_text_keeps_the_main_reason(self):
+        self.allow()
+        self.change({"grade": "red", "actions_grade": "red", "risk": {"score": 10, "grade": "green", "reasons": [[10, "일반 코드: \x1b\u202e" + "a/" * 200]]}})
+        text = merge.question("sample", "T1")
+        self.assertIn("이유: 서비스 레포 Actions 등급 🔴, 일반 코드: a/a/", text)
+        self.assertLess(len(text), 400)
+        self.change({"risk": None})
+        self.assertEqual(merge.question("sample", "T1"), "")
+        self.assertEqual(self.asked()["permissionDecision"], "allow")
+        self.refused("허가하지 않은")
+
+    def test_red_from_window_to_merge(self):
+        self.allow()
+        self.change({"grade": "red"})
+        value = self.asked()["updatedInput"]["command"].split()[-1]
+        now = {"number": 12, "state": "OPEN", "headRefName": self.task()["branch"], "baseRefName": "main", "headRefOid": HEAD, "title": "제목", "labels": []}
+        with mock.patch.object(github, "pull_request", side_effect=[now, {**now, "state": "MERGED"}]), mock.patch.object(github, "gh") as gh, \
+                mock.patch.object(github, "ci", return_value=([("test", "SUCCESS")], True)), mock.patch.object(github, "delete_branch", return_value=""):
+            self.assertIn("🔴", self.ok("task", "merge", "sample", "T1", "--ticket", value))
+        gh.assert_called_once()
+
+    def test_label_turned_red_after_ready(self):
+        self.allow()
+        with self.assertRaisesRegex(Refused, "Actions"):
+            self.merge(ready={"labels": [{"name": "risk:high"}]})
+        self.change({"grade": "red"})
+        self.assertEqual(len(self.merge(ticket="red", ready={"labels": [{"name": "risk:high"}]})), 2)
 
     def test_no_window_for_what_cannot_be_merged(self):
         self.allow()

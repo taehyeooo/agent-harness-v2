@@ -1,5 +1,4 @@
 """매니저의 병합. 사용자가 이 기기의 설정에서 켠 프로젝트에서만, 검증이 판정한 커밋 그대로 병합한다."""
-import re
 import sys
 import time
 from datetime import datetime
@@ -68,13 +67,13 @@ def question(slug, tid):
         task = tasks.get(config.open_store(), slug, tid)
         if not mode(slug) or refusal(task) or task["verdict"]["grade"] != RED:
             return ""
-    except HarnessError:
+        v = task["verdict"]
+        why = [f"{name} 🔴" for name, grade in (("검증 지적", (v["review"] or {}).get("grade")), ("서비스 레포 Actions 등급", v["actions_grade"])) if grade == RED]
+        why = " ".join(", ".join(why + [text for _, text in v["risk"]["reasons"]]).split())
+        why = "".join(c for c in why if c.isprintable())  # 파일 이름의 제어 문자가 창의 글을 바꾸지 않게 한다
+        return f"{slug} PR #{task['pr']} 병합, 판정 {label(v)}, 커밋 {v['head'][:7]}. 🔴인 이유: {why if len(why) <= 300 else why[:300] + '…'}."
+    except (HarnessError, KeyError, TypeError):  # 모양이 다른 기록은 허가를 받지 못해 병합 명령이 거절한다
         return ""
-    v = task["verdict"]
-    why = [text for _, text in v["risk"]["reasons"]]
-    why += [f"{name} 🔴" for name, grade in (("검증 지적", (v["review"] or {}).get("grade")), ("서비스 레포 Actions 등급", v["actions_grade"])) if grade == RED]
-    why = re.sub(r"\s+", " ", ", ".join(why))
-    return f"{slug} PR #{task['pr']} 병합, 판정 {label(v)}, 커밋 {v['head'][:7]}. 🔴인 이유: {why if len(why) <= 300 else why[:300] + '…'}"
 
 
 def record(slug, task, result):
