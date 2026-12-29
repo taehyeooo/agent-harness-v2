@@ -135,29 +135,32 @@ def merge(store, slug, tid, ticket=None):
             raise Refused("확인하는 사이에 작업 상태가 바뀌었습니다. harness status로 다시 확인하세요.")
 
     info = check(slug, tid, project, task)
-    draft = info.get("isDraft")
     unchanged()
-    if draft:
+    opened = ""
+    if info.get("isDraft"):
         github.ready(project["repo"], task["pr"])
-    requested = False
-    try:
-        if draft:  # 초안을 풀면 CI가 새로 돌고 등급이 바뀔 수 있다
+        opened = f"\nPR #{task['pr']}은 초안에서 준비 상태로 바뀐 채 열려 있습니다."
+        try:  # 초안을 풀면 CI가 새로 돌고 등급이 바뀔 수 있다
             settle()
             info = check(slug, tid, project, task)
             unchanged()
-        requested = True
-        # 사용자의 병합과 구별되게 병합 커밋에 적는다. 첫 줄은 GitHub이 원래 넣는 PR 제목이다
+        except HarnessError as e:
+            raise type(e)(f"{e}{opened}") from None
+    failed = None
+    try:  # 사용자의 병합과 구별되게 병합 커밋에 적는다. 첫 줄은 GitHub이 원래 넣는 PR 제목이다
         github.merge(project["repo"], task["pr"], v["head"], f"{info['title']}\n\n하네스 매니저 병합, 판정 {label(v)}")
     except HarnessError as e:
-        if requested:  # 답이 늦었을 뿐 병합됐을 수 있다
-            record(slug, task, "unconfirmed")
-        raise type(e)(f"{e}" + (f"\nPR #{task['pr']}은 초안에서 준비 상태로 바뀐 채 열려 있습니다." if draft else "")) from None
+        failed = e  # 답이 늦었을 뿐 병합됐을 수 있다. 아래에서 다시 본다
     try:
         after = github.pull_request(project["repo"], task["pr"])
     except HarnessError as e:
         record(slug, task, "unconfirmed")
-        raise HarnessError(f"{e}\n병합을 요청한 뒤 결과를 확인하지 못했습니다. 이미 병합됐을 수 있습니다. GitHub에서 PR #{task['pr']}을 확인하세요. 작업 브랜치는 지우지 않았습니다: {task['branch']}") from None
-    record(slug, task, "merged" if after["state"] == "MERGED" else "unconfirmed")
-    if after["state"] != "MERGED":
+        raise HarnessError(f"{failed or e}\n병합을 요청한 뒤 결과를 확인하지 못했습니다. 이미 병합됐을 수 있습니다. GitHub에서 PR #{task['pr']}을 확인하세요. 작업 브랜치는 지우지 않았습니다: {task['branch']}") from None
+    # 거절된 틈에 다른 커밋이 병합됐으면 이 병합이 아니다
+    merged = after["state"] == "MERGED" and (not failed or after["headRefOid"] == v["head"])
+    record(slug, task, "merged" if merged else "failed" if failed else "unconfirmed")
+    if not merged:
+        if failed:
+            raise HarnessError(f"{failed}{opened if after['state'] == 'OPEN' else ''}")
         raise Refused(f"병합을 요청했지만 아직 병합되지 않았습니다: {after['state']}. GitHub에서 PR #{task['pr']}을 확인하세요.")
     return v, clean(store, project["repo"], task["branch"], v["head"])

@@ -104,7 +104,7 @@ class MergeTest(VerifyCase):
     def wait(self):
         self.calls.append(("-", "wait"))
 
-    def merge(self, after="MERGED", ticket="allow", ci=None, ran=True, ready=None, left="", fail="", **info):
+    def merge(self, after="MERGED", ticket="allow", ci=None, ran=True, ready=None, left="", fail="", tip=HEAD, **info):
         """(부른 gh 명령들). 거절하면 Refused가 난다."""
         ticket = ticket and give(ticket)
         t = self.task()
@@ -117,7 +117,7 @@ class MergeTest(VerifyCase):
             if a[1] == fail:
                 raise HarnessError("거절")
         looks = [now, {**now, **(ready or {})}] if now["isDraft"] else [now]
-        with mock.patch.object(github, "pull_request", side_effect=[*looks, {**now, "state": after}]), mock.patch.object(merge, "settle", side_effect=self.wait), \
+        with mock.patch.object(github, "pull_request", side_effect=[*looks, {**now, "state": after, "headRefOid": tip}]), mock.patch.object(merge, "settle", side_effect=self.wait), \
                 mock.patch.object(github, "ci", side_effect=[(c, ran) for c in ci] if ci else None, return_value=([("test", "SUCCESS")], ran)), \
                 mock.patch.object(github, "gh", side_effect=gh), \
                 mock.patch.object(github, "delete_branch", side_effect=[left or ""] if not isinstance(left, Exception) else left) as self.deleted:
@@ -219,6 +219,7 @@ class MergeTest(VerifyCase):
         with mock.patch.object(github, "pull_request", side_effect=[now, HarnessError("답하지 않습니다")]), mock.patch.object(github, "gh"), \
                 mock.patch.object(github, "ci", return_value=([], True)), self.assertRaisesRegex(HarnessError, "(?s)이미 병합됐을 수.*지우지 않았습니다"):
             merge.merge(self.store, "sample", "T1", value)
+        self.assertEqual([r["verdict"] for r in self.results()], ["unconfirmed"])
 
     def results(self):
         return [r for r in guard_hook.records() if r["verdict"] in guard_hook.MERGED]
@@ -235,10 +236,22 @@ class MergeTest(VerifyCase):
         with self.assertRaises(Refused):
             self.merge(after="OPEN")
         with self.assertRaises(HarnessError):
-            self.merge(fail="merge")
-        self.assertEqual([r["verdict"] for r in self.results()], ["merged", "unconfirmed", "unconfirmed"])
+            self.merge(fail="merge", after="OPEN")
+        self.assertEqual([r["verdict"] for r in self.results()], ["merged", "unconfirmed", "failed"])
         stats = json.loads(self.ok("guard", "stats", "--json"))
-        self.assertEqual((stats["total"], stats["merged"], stats["unconfirmed"]), (0, 1, 2))
+        self.assertEqual((stats["total"], stats["merged"], stats["failed"], stats["unconfirmed"]), (0, 1, 1, 1))
+        guard_hook.record({"at": "2026-01-02T03:04:05+09:00", "verdict": "allow", "rule": None})
+        self.assertIn("성공 1번, 실패 1번, 확인 못 함 1번", self.ok("guard", "stats"))
+
+    def test_late_answer_is_checked_again(self):
+        self.allow()
+        self.merge(fail="merge")  # 오류로 끝났지만 실제로는 병합됐다
+        self.assertEqual([r["verdict"] for r in self.results()], ["merged"])
+        self.deleted.assert_called_once()
+        with self.assertRaisesRegex(HarnessError, "거절$"):  # 그 틈에 사용자가 다른 커밋을 병합했다
+            self.merge(fail="merge", tip="b" * 40)
+        self.assertEqual([r["verdict"] for r in self.results()], ["merged", "failed"])
+        self.deleted.assert_not_called()
 
     def test_draft_is_made_ready_then_merged(self):
         self.allow()
@@ -269,7 +282,7 @@ class MergeTest(VerifyCase):
         self.allow()
         for draft in (True, False):
             with self.assertRaises(HarnessError) as e:
-                self.merge(isDraft=draft, fail="merge")
+                self.merge(isDraft=draft, fail="merge", after="OPEN")
             self.assertEqual("준비 상태로" in str(e.exception), draft)
 
     def test_needs_a_fresh_ticket_every_time(self):
