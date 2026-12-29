@@ -2,7 +2,10 @@
 import json
 import re
 import shutil
+import signal
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -10,20 +13,24 @@ from harness.runners.base import Runner
 from harness.store import HarnessError, run_git
 
 ENDED = {"succeeded": "finished", "failed": "failed", "stopped": "failed", "abandoned": "failed"}
-
-
 REMOTE_SECONDS = 600
-PROMPT = re.compile(r"(PS )?[A-Za-z]:[\\/][^<>|]*>|.{0,200}[%$#❯➜]")
 KEEP = re.compile(r"emulator|에뮬|server|서버", re.I)
 
 
 def idle(terminal, path):
-    """셸이 다음 명령을 기다리기만 하는 터미널인지. 확실하지 않으면 거짓이다."""
+    """셸이 그 폴더에서 다음 명령을 기다리기만 하는 터미널인지. 확실하지 않으면 거짓이다.
+
+    프롬프트가 폴더 이름으로 끝나야 한다. 진행률, 입력을 기다리는 프로그램, ssh나 도커 안의 셸을 빈 셸로 보지 않는다.
+    """
     names = {terminal.get("title") or "", terminal.get("paneTitle") or ""} - {Path(path).name}  # 폴더 이름은 Orca가 붙인 제목이다
     if terminal.get("agentIdentity") or any(map(KEEP.search, names)):
         return False
     lines = [line.strip() for line in (terminal.get("preview") or "").splitlines() if line.strip()]
-    return bool(lines) and any(PROMPT.fullmatch("".join(lines[-n:])) for n in (1, 2))  # 긴 경로는 두 줄로 꺾인다
+    if any(re.match(r"\[\d+\]", line) for line in lines):  # 뒤에서 도는 작업이 있다
+        return False
+    name = re.escape(Path(path).name)
+    prompt = re.compile(rf"(PS )?[A-Za-z]:[\\/]([^<>|]*[\\/])?{name}>|(.{{0,200}}[ /])?{name} ?[%$#❯➜]")
+    return bool(lines) and any(prompt.fullmatch("".join(lines[-n:])) for n in (1, 2))  # 긴 경로는 두 줄로 꺾인다
 
 
 def orca(*args):
@@ -142,6 +149,8 @@ class OrcaRunner(Runner):
         if not repo:
             raise HarnessError("그 기기의 Orca에 이 레포가 없습니다.")
         shell = ("--shell", "powershell.exe") if env.get("hostPlatform") == "win32" else ()
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # 기다리다 꺼져도 아래에서 터미널을 닫는다
         made = self.call("terminal", "create", *at, "--worktree", f"path:{repo['path']}", "--title", "harness 정리", *shell)["terminal"]["handle"]
         try:
             time.sleep(self.wait * 2)  # 셸이 뜰 때까지
@@ -158,7 +167,7 @@ class OrcaRunner(Runner):
             try:
                 self.call("terminal", "close", *at, "--terminal", made)
             except HarnessError:
-                pass
+                print(f"참고: {machine} 기기의 'harness 정리' 터미널을 닫지 못했습니다. 직접 닫으세요.", file=sys.stderr)
 
     def remove(self, repo, path):
         # 세션이 막 끝났으면 Orca가 아직 살아 있다고 볼 수 있다. 강제로 지우지 않고 조금 뒤 다시 한다.

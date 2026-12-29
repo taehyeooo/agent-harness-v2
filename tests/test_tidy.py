@@ -129,6 +129,98 @@ class TidyTest(VerifyCase):
             self.ok("task", "cancel", "sample", "T1", "--reason", "그만")
         self.assertIn("--keep-folder", remote.call_args.args[2][1])
 
+    def leave(self):
+        """끝났지만 폴더가 남은 작업을 만든다."""
+        self.round()
+        self.busy.write_text("api", encoding="utf-8")
+        self.close()
+        self.busy.unlink()
+        self.assertTrue(self.path.exists())
+
+    def test_stale_can_keep_folders(self):
+        self.leave()
+        self.cli("task", "clean", "--stale", "--keep-folder")
+        self.assertTrue(self.path.exists())
+
+    def test_env_file_is_not_lost(self):
+        exclude = Path(git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info/exclude"
+        with exclude.open("a", encoding="utf-8") as f:
+            f.write("\n.env*\n*.log\n")
+        (self.path / ".env.local").write_text("A=1", encoding="utf-8")
+        (self.path / "x.log").write_text("x", encoding="utf-8")
+        self.round()
+        out = self.close()
+        self.assertIn(".env.local", out)
+        self.assertNotIn("A=1", out)
+        self.assertTrue(self.path.exists())
+        (self.repo / ".env.local").write_text("A=1", encoding="utf-8")
+        self.ok("task", "clean", "sample", "T1")
+        self.assertFalse(self.path.exists())
+
+    def test_untracked_files_are_seen_whatever_the_settings(self):
+        git(self.repo, "config", "status.showUntrackedFiles", "no")
+        self.round()
+        (self.path / "note.txt").write_text("x", encoding="utf-8")
+        self.assertIn("커밋하지 않은 변경", self.close())
+        self.assertTrue((self.path / "note.txt").exists())
+
+    def test_commit_made_while_cleaning_is_kept(self):
+        self.round()
+        made = []
+
+        def commit(runner, path):
+            if Path(path) == self.path:
+                git(path, "commit", "-q", "--allow-empty", "-m", "late")
+                made.append(git(path, "rev-parse", "HEAD"))
+            return []
+        with mock.patch.object(type(self.runner), "close_idle", commit):
+            self.assertIn("브랜치를 남겨 둡니다", self.close())
+        self.assertEqual(git(self.repo, "rev-parse", self.task()["branch"]), made[0])
+
+    def test_idle_terminals_close_even_when_the_folder_stays(self):
+        self.round()
+        (self.path / "a.txt").write_text("x", encoding="utf-8")
+        with mock.patch.object(type(self.runner), "close_idle", return_value=[]) as closed:
+            self.close()
+        self.assertIn(mock.call(str(self.path)), closed.call_args_list)
+
+    def test_cancel_stops_a_worker_on_another_machine_first(self):
+        self.add(owned_paths=["x/"])
+        self.start("T2")
+        with tasks.edit(self.store, "sample", "T2", "다른 기기") as t:
+            t["runs"][0]["machine"] = "laptop"
+        with mock.patch.object(type(self.runner), "remote", return_value=tidy.report(["run-1: 못 멈춤"], [])):
+            code, _, err = self.cli("task", "cancel", "sample", "T2", "--reason", "그만")
+        self.assertEqual(code, 1)
+        self.assertIn("못 멈춤", err)
+        self.assertEqual(self.task("T2")["status"], "running")
+        with mock.patch.object(type(self.runner), "remote", return_value=tidy.report([], [])) as remote:
+            self.ok("task", "cancel", "sample", "T2", "--reason", "그만")
+        self.assertEqual([c.args[2][1] for c in remote.call_args_list],
+                         ["harness task clean sample T2 --stop --here --report", "harness task clean sample T2 --keep-folder --here --report"])
+        self.assertEqual(self.task("T2")["status"], "cancelled")
+
+    def test_stop_only_stops(self):
+        self.add(owned_paths=["x/"])
+        self.start("T2")
+        self.assertIn("HARNESS-REPORT:", self.ok("task", "clean", "sample", "T2", "--stop", "--here", "--report"))
+        self.assertEqual(self.runner.status(self.worker("T2")["handle"]), "failed")
+        self.assertEqual(self.task("T2")["status"], "running")
+        self.assertTrue(Path(self.worker("T2")["path"]).exists())
+
+    def test_gone_reaches_the_other_machine(self):
+        self.round()
+        self.move_to("laptop")
+        with mock.patch.object(type(self.runner), "remote", return_value=tidy.report([], [])) as remote, self.info(state="MERGED"):
+            self.ok("task", "done", "sample", "T1", "--gone")
+        self.assertIn("--gone", remote.call_args.args[2][1])
+
+    def test_strange_answer_from_orca(self):
+        self.round()
+        self.move_to("laptop")
+        with mock.patch.object(type(self.runner), "remote", side_effect=KeyError("terminal")):
+            self.assertIn("정리하지 못했습니다", self.close())
+
     def test_report_never_asks_another_machine(self):
         self.round()
         self.move_to("laptop")
@@ -138,7 +230,7 @@ class TidyTest(VerifyCase):
         remote.assert_not_called()
 
     def test_wrong_words(self):
-        for args in ((), ("sample",), ("sample", "T1", "--stale")):
+        for args in ((), ("sample",), ("sample", "T1", "--stale"), ("--stale", "--gone"), ("--stale", "--stop")):
             self.assertNotEqual(self.cli("task", "clean", *args)[0], 0)
 
 
@@ -149,12 +241,15 @@ def shell(preview, title="sample-t1", **more):
 class IdleTest(unittest.TestCase):
     def test_only_a_waiting_shell_is_idle(self):
         path = "C:/w/sample-t1"
-        for text in ("PS C:\\w\\sample-t1>", "npm audit fix\nPS C:\\w\\sample-t1>", "C:\\w\\sample-t1>", "me@pc sample-t1 %", "~/w/sample-t1 ❯", "me@pc:~/w$ ", "PS C:\\w\\very-long\n-name\\sample-t1>"):
+        for text in ("PS C:\\w\\sample-t1>", "npm audit fix\nPS C:\\w\\sample-t1>", "C:\\w\\sample-t1>", "me@pc sample-t1 %", "~/w/sample-t1 ❯", "me@pc:~/w/sample-t1$ ", "PS C:\\w\\very-long\n-name\\sample-t1>"):
             self.assertTrue(idle(shell(text), path), text)
         for t in (shell(""), shell("PS C:\\w> npm run dev"), shell("ready on http://localhost:3000"), shell("PS C:\\w>", agentIdentity="claude"), shell("PS C:\\w>", title="emulator-5556"),
                   shell("PS C:\\w>", paneTitle="개발 서버"), shell("PS C:\\w>\nVITE ready"), shell(None)):
             self.assertFalse(idle(t, path), t)
-        self.assertTrue(idle(shell("PS C:\\w>", title="web-server-t1"), "C:/w/web-server-t1"))  # 폴더 이름이 그럴 뿐이다
+        for text in ("Downloading 45%", "Bundling sample-t1 45%", "me@prod:~$", "root@3f2a:/app#", "emu64a:/ $", "[1] 4242\nme@pc sample-t1 %", "? Pick\n❯",
+                     "C:\\w\\sample-t1\nEnter value>", "PS C:\\w\\sample-t11>", "PS C:\\w\\other-sample-t1>"):
+            self.assertFalse(idle(shell(text), path), text)
+        self.assertTrue(idle(shell("PS C:\\w\\web-server-t1>", title="web-server-t1"), "C:/w/web-server-t1"))  # 폴더 이름이 그럴 뿐이다
 
 
 class OrcaTidyTest(TempCase):
@@ -173,8 +268,8 @@ class OrcaTidyTest(TempCase):
         return [c[c.index("--terminal") + 1] for c in self.calls if c[1] == "close"]
 
     def test_closes_only_idle_ones(self):
-        rows = [shell("PS C:\\w>"), {**shell("listening"), "handle": "t2", "title": "api"}, {**shell("PS C:\\w>"), "handle": "t3", "connected": False}]
-        self.assertEqual(self.runner(terminal_list={"terminals": rows}).close_idle("C:/w"), ["api"])
+        rows = [shell("PS C:\\w\\app>"), {**shell("listening"), "handle": "t2", "title": "api"}, {**shell("PS C:\\w>"), "handle": "t3", "connected": False}]
+        self.assertEqual(self.runner(terminal_list={"terminals": rows}).close_idle("C:/w/app"), ["api"])
         self.assertEqual(set(self.closed()), {"t1"})
 
     ENV = {"environments": [{"name": "laptop", "hostPlatform": "win32"}]}
