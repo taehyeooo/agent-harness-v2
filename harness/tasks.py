@@ -521,6 +521,7 @@ def start(store, slug, tid, runner, replace=False, gone=False):
     if replace:
         if task["status"] != "running" or not old:
             raise Refused("하고 있는 작업만 새 워커로 바꿀 수 있습니다.")
+        guard_hook.check(slug)  # 새 워커를 못 띄울 상태면 돌던 워커를 멈추지 않는다
         stop_run(slug, tid, old, runner, gone)
     with edit(store, slug, tid, "워커 시작") as task:
         if replace:
@@ -584,6 +585,7 @@ def deliver(store, slug, tid, runner):
     w = config.workers().get(k)
     if not w or not w["handle"] or not Path(w["path"]).is_dir():
         raise Refused(f"예전 워커가 없습니다. harness task start {slug} {tid} --replace로 새 워커에게 맡기세요.")
+    guard_hook.prepare(slug, w["path"])
     file = write_local(w["path"], "request.md", request_text(store, slug, task))
     sent, handle = task["request"], runner.send(w["handle"], f"{slug} {tid} 이어서 할 일", file)
     with edit(store, slug, tid, "요청 전달") as task:

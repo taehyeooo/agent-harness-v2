@@ -736,9 +736,10 @@ class InstallTest(HookTest):
         exe = self.tmp / "harness"
         exe.write_text("", encoding="utf-8")
         self.install(str(exe))
-        self.assertEqual(doctor.check_guard()[0], "ok")
-        (self.repo / ".claude/settings.local.json").write_text("{}", encoding="utf-8")
-        self.assertEqual(doctor.check_guard()[0], "fail")
+        with mock.patch.object(guard_hook, "ready"):
+            self.assertEqual(doctor.check_guard()[0], "ok")
+            (self.repo / ".claude/settings.local.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(doctor.check_guard()[0], "fail")
 
     def worker(self):
         folder = self.tmp / "work"
@@ -751,13 +752,16 @@ class InstallTest(HookTest):
         guard_hook.prepare("sample", folder)
         self.assertFalse((folder / ".claude").exists())
         self.install()
-        guard_hook.prepare("sample", folder)
+        with mock.patch.object(guard_hook, "ready") as ready:
+            guard_hook.prepare("sample", folder)
+        ready.assert_called_once_with("/opt/harness/bin/harness")
         self.assertTrue((folder / ".claude/settings.local.json").exists())
 
     def test_uninstall_goes_on_after_a_failure(self):
         folder = self.worker()
         self.install()
-        guard_hook.prepare("sample", folder)
+        with mock.patch.object(guard_hook, "ready"):
+            guard_hook.prepare("sample", folder)
         (self.repo / ".claude/settings.local.json").write_text("{", encoding="utf-8")
         code, out, _ = self.cli("guard", "uninstall", "sample")
         self.assertEqual(code, 1)

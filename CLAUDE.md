@@ -20,6 +20,7 @@ AI 코딩 에이전트 여러 개가 계획, 구현, 검증을 나눠 맡고 사
 - 워커는 `worker-start --on windows --base-branch origin/main`으로 띄운다. 윈도우 원본 폴더의 main은 오래돼서 `main`을 쓰면 엉뚱한 기준으로 폴더가 생긴다.
 - 윈도우에 이 레포가 없으면 먼저 클론하고 Orca에 등록한다. 커밋 작성자는 레포 로컬 설정에 GitHub noreply 주소로 둔다.
 - 새 작업 폴더에서 context7 MCP 확인 창 때문에 워커가 멈추면, 터미널을 읽고 엔터로 넘긴 뒤 `--retry-of`로 다시 시작한다.
+- 하네스는 레포의 main에서 `python3 tools/install.py`로 설치한다. 윈도우에서는 `py tools/install.py`다. 설치를 마쳤다고 나온 뒤에만 그 기기에 워커를 띄운다.
 - 리뷰처럼 가벼운 워커는 맥에서 띄워도 된다. 끝난 워커는 바로 `worker-release`로 닫는다.
 - 윈도우 워커가 사용자의 승인이나 확인이 필요한 일에 막히면, 그 부분만 맥에서 진행하고 사용자에게 알린다.
 

@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from harness import brief, config, decisions, github, learn, projects, risk, tasks
+from harness import brief, config, decisions, github, guard_hook, learn, projects, risk, tasks
 from harness.risk import MARKS, worst
 from harness.store import HarnessError, Refused, SCHEMA, read_json, run_git
 
@@ -50,6 +50,7 @@ def start(store, slug, tid, runner, replace=False, gone=False, agent=None):
     if old and old["state"] in tasks.LIVE:
         if not replace:
             raise Refused(f"이미 검증하고 있습니다. 새로 시작하려면 harness verify start {slug} {tid} --replace")
+        guard_hook.check(slug)  # 새 검증자를 못 띄울 상태면 돌던 검증자를 멈추지 않는다
         tasks.stop_run(slug, tid, old, runner, gone)
     head = None
     if task["kind"] == "change":
