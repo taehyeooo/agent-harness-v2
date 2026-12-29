@@ -7,7 +7,7 @@ from harness import config, github, guard_hook, projects, risk, tasks
 from harness.risk import MARKS, worst
 from harness.store import HarnessError, Refused
 
-ALLOWED = ("green", "orange")
+RED = "red"  # 확인 창에서 🔴임을 보고 승인한 허가
 CI_PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")  # GitHub 필수 검사와 같은 기준이다
 CI_WAITING = ("PENDING", "EXPECTED")
 KEEP = {"main", "master", "develop", "dev", "stage", "staging", "prod", "production", "qa", "next", "release", "releases"}  # 병합한 뒤에도 계속 쓰는 브랜치 이름
@@ -48,8 +48,8 @@ def refusal(task):
         return "병합할 PR이 없는 작업입니다."
     if task["status"] != "passed" or not v:
         return f"검증을 통과한 작업이 아닙니다: {task['status']}"
-    if v["grade"] not in ALLOWED:
-        return f"판정이 {MARKS.get(v['grade'], v['grade'])}입니다."
+    if v["grade"] not in MARKS:
+        return f"판정이 {v['grade']}입니다."
     if v["accepted_skips"]:
         return f"확인하지 못한 검사가 있습니다: {', '.join(v['accepted_skips'])}"
     if not v["head"]:
@@ -59,6 +59,21 @@ def refusal(task):
 
 def label(verdict):
     return f"{MARKS[verdict['grade']]} {verdict['risk']['score']}점"
+
+
+def question(slug, tid):
+    """🔴 PR의 병합이면 확인 창에 띄울 한 줄. 아니면 빈 글이고, 병합할 수 없는 작업은 묻지 않고 병합 명령이 거절한다."""
+    try:
+        task = tasks.get(config.open_store(), slug, tid)
+        if not mode(slug) or refusal(task) or task["verdict"]["grade"] != RED:
+            return ""
+        v = task["verdict"]
+        why = [f"{name} 🔴" for name, grade in (("검증 지적", (v["review"] or {}).get("grade")), ("서비스 레포 Actions 등급", v["actions_grade"])) if grade == RED]
+        why = " ".join(", ".join(why + [text for _, text in v["risk"]["reasons"]]).split())
+        why = "".join(c for c in why if c.isprintable())  # 파일 이름의 제어 문자가 창의 글을 바꾸지 않게 한다
+        return f"{slug} PR #{task['pr']} 병합, 판정 {label(v)}, 커밋 {v['head'][:7]}. 🔴인 이유: {why if len(why) <= 300 else why[:300] + '…'}."
+    except (HarnessError, KeyError, TypeError):  # 모양이 다른 기록은 허가를 받지 못해 병합 명령이 거절한다
+        return ""
 
 
 def record(slug, task, result):
@@ -94,8 +109,8 @@ def check(slug, tid, project, task):
     tasks.check_pr(project, task, info)
     if info["headRefOid"] != v["head"]:
         raise Refused(f"판정 뒤 커밋이 바뀌었습니다. 판정 {v['head'][:7]}, 지금 {info['headRefOid'][:7]}. harness task done {slug} {tid}로 되돌린 뒤 다시 검증하세요.")
-    if worst(risk.label_grade(info["labels"])) not in ALLOWED:  # 판정한 뒤에 붙은 등급일 수 있다
-        raise Refused("서비스 레포 Actions 등급이 🔴입니다. 이 병합은 사용자가 합니다.")
+    if worst(risk.label_grade(info["labels"])) == RED != v["grade"]:  # 확인 창에는 판정의 등급만 나온다
+        raise Refused("판정한 뒤에 서비스 레포 Actions 등급이 🔴으로 바뀌었습니다. 이 병합은 사용자가 합니다.")
     if why := ci_refusal(project["repo"], task["pr"], v["head"]):
         raise Refused(why)
     return info
@@ -123,7 +138,7 @@ def merge(store, slug, tid, ticket=None):
     if why := refusal(task):
         raise Refused(f"{why} 이 병합은 사용자가 합니다.")
     # 누가 부르는지는 실행 전 검사만 안다. 워커, 훅이 없는 세션, 검사가 알아보지 못한 모양에는 허가가 없다
-    if given not in ((ASK,) if how == ASK else ("allow", ASK)):
+    if given not in ((RED,) if task["verdict"]["grade"] == RED else (ASK, RED) if how == ASK else ("allow", ASK, RED)):
         raise Refused(f"실행 전 검사가 허가하지 않은 병합입니다. 훅이 켜진 매니저 세션에서, 다른 명령과 묶지 말고 harness task merge {slug} {tid}만 실행하세요.")
     if datetime.fromisoformat(task["verdict"]["at"]).timestamp() > made:
         raise Refused("병합을 부른 뒤에 판정이 새로 나왔습니다. 사용자가 확인한 커밋과 다를 수 있으니 같은 명령을 다시 부르세요.")

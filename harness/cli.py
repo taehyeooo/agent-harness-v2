@@ -220,7 +220,7 @@ def cmd_guard_uninstall(a):
 
 def cmd_guard_allow_merge(a):
     merge.allow(config.open_store(), a.slug, a.deploys)
-    print(f"매니저의 병합을 켰습니다: {a.slug}\n검증을 통과한 🟢와 🟠만, 판정한 커밋 그대로 병합합니다."
+    print(f"매니저의 병합을 켰습니다: {a.slug}\n검증을 통과한 PR만, 판정한 커밋 그대로 병합합니다. 🔴은 병합마다 확인 창을 띄웁니다."
           + (" 병합이 곧 운영 배포라서 병합마다 확인 창을 띄웁니다." if a.deploys else "") + "\n실행 전 검사의 훅이 있는 폴더에서 연 매니저 세션만 병합할 수 있습니다." + f"\n끄려면 harness guard block-merge {a.slug}")
 
 
