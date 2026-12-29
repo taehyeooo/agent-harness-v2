@@ -112,6 +112,7 @@ REASONS = {
     "merge": "병합은 사용자가 합니다.",
     "harness-files": "하네스 설정과 상태, 검사가 들어 있는 설정 파일은 harness 명령으로만 바꿉니다. 다른 설정이면 사용자에게 부탁하세요.",
     "uninstall": "검사를 끄는 것은 사용자가 터미널에서 직접 합니다.",
+    "allow-merge": "매니저의 병합을 켜는 것은 사용자가 터미널에서 직접 합니다.",
     "worker-harness": "워커는 하네스 상태를 바꾸지 않습니다. 결과를 보고하고 끝내면 매니저가 기록합니다.",
     "secret-edit": "비밀값 파일을 고치는 명령입니다.",
     "deploy": "운영 배포로 보입니다.",
@@ -143,6 +144,7 @@ class Context:
     deploy: list = field(default_factory=list)
     paid: list = field(default_factory=list)
     projects: list = field(default_factory=list)  # 등록된 모든 프로젝트
+    merge_deploys: set = field(default_factory=set)  # 병합하면 운영에 배포되는 프로젝트 이름
 
 
 def secret_name(name):
@@ -314,6 +316,16 @@ def split_values(args, takes):
 def positional(words):
     """옵션을 뺀 명령. kubectl -n prod apply는 kubectl apply가 된다."""
     return [words[0], *split_values(words[1:], VALUES.get(words[0], set()) | COMMON_VALUES)[0]] if words else []
+
+
+def python_module(args):
+    """python -u -m harness처럼 모듈을 부르면 모듈 이름 다음의 자리. 아니면 0이다."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if re.fullmatch(r"-[a-zA-Z]*m", args[i]):
+            return i + 2 if i + 1 < len(args) else 0
+        i += 2 if args[i] in ("-W", "-X") else 1
+    return 0
 
 
 def through_runner(words):
@@ -496,6 +508,9 @@ class Scan:
         if name not in TEXT and (BYPASS & {a.split("=")[0] for a in args} or "--permission-mode=bypassPermissions" in args
                                  or ("--permission-mode" in args and "bypassPermissions" in args)):
             yield "bypass"
+        if (name not in TEXT | READERS | SEARCHERS | SHELLS | {"git", "gh", "harness", "for", "find", "perl"} and (name != "orca" or "terminal" in args)
+                and any(re.search(r"^allow-merge$|\bguard\W+allow-merge\b", self.value(a)) for a in args) and not {"--help", "-h"} & set(args)):
+            yield "allow-merge"  # script나 orca terminal send처럼 다른 터미널로 넘기는 모양
         if name in WRITERS or name in SED and any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args) or edits_in_place(name, args):
             targets = [a for a in args if not a.startswith("-")]
             if any(self.closed(p) for p in (targets[-1:] if name in ("cp", "rsync", "install") else targets)):
@@ -511,8 +526,10 @@ class Scan:
                 yield from self.rules(c)
         elif name == "harness":
             yield from self.harness(args)
-        elif re.fullmatch(r"python[\d.]*|py", name) and args[:2] == ["-m", "harness"]:
-            yield from self.harness(args[2:])
+        elif re.fullmatch(r"python[\d.]*(\.exe)?|py", name) and (at := python_module(args)) and args[at - 1] == "harness":
+            yield from self.harness(args[at:])
+        elif name == "harness.exe":
+            yield from self.harness(args)
         elif name == "cd" and args:
             self.cwd = self.path(args[-1])
         elif name == "find":
@@ -811,9 +828,15 @@ class Scan:
             yield "deploy"
 
     def harness(self, args):
+        args = [self.value(a) for a in args]
         pair = tuple(a for a in args if not a.startswith("-"))[:2]
         if pair == ("guard", "uninstall") and not {"--help", "-h"} & set(args):
             yield "uninstall"
+        if pair == ("guard", "allow-merge") and not {"--help", "-h"} & set(args):
+            yield "allow-merge"
+        if pair == ("task", "merge") and self.ctx.merge_deploys:
+            if any(n in self.ctx.merge_deploys or re.search(rf"[{UNKNOWN}{QUOTED}{LISTED}{CURRENT}{{}}]", n) for n in args):
+                yield "deploy"
         if self.ctx.worker and args and args[0] not in HARNESS_READ and pair not in HARNESS_READ_PAIRS and "--help" not in args:
             yield "worker-harness"
 

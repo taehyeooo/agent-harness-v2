@@ -5,7 +5,7 @@ import subprocess
 
 from harness.store import HarnessError
 
-PR_FIELDS = "number,state,headRefName,baseRefName,headRefOid,mergedAt,labels,title,isCrossRepository"
+PR_FIELDS = "number,state,headRefName,baseRefName,headRefOid,mergedAt,labels,title,isCrossRepository,isDraft"
 
 
 def gh(*args):
@@ -18,7 +18,7 @@ def gh(*args):
     except subprocess.TimeoutExpired:
         raise HarnessError("GitHub이 답하지 않습니다.") from None
     if r.returncode:
-        raise HarnessError(f"GitHub 조회가 실패했습니다: {r.stderr.strip()}")
+        raise HarnessError(f"GitHub 명령이 실패했습니다: {r.stderr.strip()}")
     return r.stdout
 
 
@@ -31,6 +31,18 @@ def read_json(text):
 
 def pull_request(repo, number):
     return read_json(gh("pr", "view", str(number), "-R", repo, "--json", PR_FIELDS))
+
+
+def merge(repo, number, head, draft=False):
+    """PR의 끝이 head일 때만 병합한다. 그사이 커밋이 올라오면 GitHub이 거절한다."""
+    if len(head) != 40:
+        raise HarnessError(f"커밋 번호 전체가 필요합니다: {head}")
+    if draft:
+        gh("pr", "ready", str(number), "-R", repo)
+    try:
+        gh("pr", "merge", str(number), "-R", repo, "--merge", "--match-head-commit", head)
+    except HarnessError as e:
+        raise HarnessError(f"{e}" + (f"\nPR #{number}은 초안에서 준비 상태로 바뀐 채 열려 있습니다." if draft else "")) from None
 
 
 def pull_files(repo, number):

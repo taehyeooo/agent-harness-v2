@@ -6,7 +6,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from harness import config, guard_hook
+from harness import config, guard_hook, merge
 from harness.store import HarnessError
 
 MIN_CLAUDE = (2, 1, 295)  # 훅의 onFailure 설정이 생긴 버전
@@ -90,7 +90,8 @@ def check_guard():
         return "fail", "켜 두었는데 훅이 없는 폴더가 있습니다. harness guard install로 다시 넣으세요: " + ", ".join(lost)
     if broken := guard_hook.all_projects(config.load()["state_dir"])[1]:
         return "warn", f"project.json을 읽지 못해, 다른 폴더에서 이 프로젝트를 향한 명령을 등록한 규칙으로 보지 못합니다: {', '.join(broken)}"
-    return "ok", ", ".join(on)
+    merges = [slug for slug in on if merge.mode(slug)]
+    return "ok", ", ".join(on) + (f". 매니저의 병합을 켠 곳: {', '.join(merges)}" if merges else "")
 
 
 def check_all():

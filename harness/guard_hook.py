@@ -1,8 +1,12 @@
 """실행 전 검사를 세션에 잇는다. 입력 읽기, 기록, 설치를 맡는다."""
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
+import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +17,8 @@ from harness.store import HarnessError, Refused, read_json, run_git, write_text
 HELP = "검사가 고장 났다면 사용자가 터미널에서 harness guard uninstall <프로젝트>를 실행하면 꺼집니다."
 SETTINGS = ".claude/settings.local.json"
 TIMEOUT = 30
+MERGE = re.compile(r"(\s*(?:[\w.~:-]*(?:/[\w.~-]+)*/)?harness(?:\.exe)?[ \t]+task[ \t]+merge[ \t]+([\w-][\w.-]*)[ \t]+(T\d+))(\s*(?:2>&1\s*)?)")
+TICKET_SECONDS = 24 * 3600  # 확인 창에 늦게 답할 수 있다. 다른 조건은 병합할 때 다시 본다
 CUT = 400
 NAMES = r"[\w-]{0,40}(?:token|secret|passw(?:or)?d|pass|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|cookie|authorization)[\w-]{0,40}"
 VALUE = r"(?:'[^']*'?|\"[^\"]*\"?|[^\s'\"]+)"
@@ -108,7 +114,8 @@ def context(data):
     return guard.Context(worker=worker, cwd=Path(cwd).as_posix(), home=Path.home().as_posix(), closed=closed, branch=branch,
                          root=git_root, is_branch=is_branch,
                          protected={"main", "master", project["base_branch"]}, deploy=project["deploy_commands"],
-                         paid=project["paid_commands"], projects=all_projects(state)[0]), slug
+                         paid=project["paid_commands"], projects=all_projects(state)[0],
+                         merge_deploys={s for s, how in merge_modes().items() if how.get("mode") != "auto"}), slug
 
 
 def record(row):
@@ -168,6 +175,9 @@ def run(stream, codex=False):
         ctx, slug = context(data)
         verdict, rule, reason = guard.decide(tool, given, ctx)
         result = answer(verdict, reason, codex)
+        if tool in ("Bash", "PowerShell") and verdict in ("allow", "ask") and not ctx.worker and not codex:
+            if command := give_ticket(given["command"], verdict):
+                result["hookSpecificOutput"]["updatedInput"] = {**given, "command": command}
         text = str(given.get("command") or given.get("file_path") or given.get("path") or "")
         if verdict == "allow" and given.get("command"):
             text = guard.outline(text)  # 허용한 명령은 이름만 남긴다
@@ -198,6 +208,43 @@ def executable():
 
 def enabled(slug):
     return slug in config.load().get("guard_projects", [])
+
+
+def merge_modes():
+    """매니저의 병합을 켠 프로젝트와 {"mode", 켤 때의 레포와 브랜치}. 모양이 틀리면 켜지 않은 것으로 본다."""
+    found = config.load().get("merge_projects")
+    return {k: v for k, v in found.items() if isinstance(v, dict)} if isinstance(found, dict) else {}
+
+
+def ticket_file(slug, tid):
+    return config.config_dir() / "merge" / f"{slug}-{tid}"
+
+
+def give_ticket(command, verdict):
+    """매니저가 부른 병합 명령에 한 번 쓰는 허가를 붙여 돌려준다. 명령이 이것 하나일 때만이다. 모르는 모양이면 None이고 병합 명령이 거절한다.
+    허가는 이 호출의 명령에만 들어간다. 사용자가 확인 창에서 거절하면 아무도 쓸 수 없다."""
+    m = MERGE.fullmatch(command)
+    if not m or m[2] not in merge_modes():
+        return None
+    value = secrets.token_hex(16)
+    try:
+        write_text(ticket_file(m[2], m[3]), f"{verdict} {hashlib.sha256(value.encode()).hexdigest()}")
+    except OSError:
+        return None
+    return f"{m[1]} --ticket {value}{m[4]}"
+
+
+def take_ticket(slug, tid, value):
+    """허가를 쓰고 (검사의 판정, 만든 시각)을 돌려준다. 다른 호출의 것이거나 오래됐으면 판정이 빈 글이다."""
+    file = ticket_file(slug, tid)
+    try:
+        made, (verdict, digest) = file.stat().st_mtime, file.read_text(encoding="utf-8").split()
+        if not hmac.compare_digest(digest, hashlib.sha256((value or "").encode()).hexdigest()):
+            return "", 0
+        file.unlink()  # 같은 허가를 둘이 쓰면 하나는 여기서 실패한다
+    except (OSError, ValueError):
+        return "", 0
+    return (verdict, made) if time.time() - made < TICKET_SECONDS else ("", 0)
 
 
 def _load(file):
@@ -267,6 +314,8 @@ def uninstall(slug):
     """한 폴더에서 실패해도 나머지에서는 뺀다. 빼지 못한 까닭을 돌려준다."""
     with config.edit() as c:
         c["guard_projects"] = [s for s in c.get("guard_projects", []) if s != slug]
+        if isinstance(c.get("merge_projects"), dict):  # 다시 켰을 때 병합까지 저절로 켜지지 않게 한다
+            c["merge_projects"].pop(slug, None)
     failed = []
     for folder in folders(slug):
         try:
