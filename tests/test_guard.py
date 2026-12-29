@@ -444,12 +444,21 @@ class OtherRepoTest(unittest.TestCase):
             f"bash -x {tool}", f"bash -euo pipefail {tool}", f"source {tool}", f"env A=1 bash {tool}", f"/bin/bash {tool}", f"bash -c 'cd {folder} && {tool}'",
             "sudo systemctl restart api", "sudo systemctl reload caddy", "ssh me@prod.example.com 'sudo systemctl restart api'",
             "ssh -i ~/.ssh/k me@prod.example.com 'sudo mv /opt/api/new.jar /opt/api/app.jar && sudo systemctl restart api'",
+            f'bash "$(ls -d /home/me/x/*/scripts/deploy.sh | sort -V | tail -1)"', f'S=$(ls -d /home/me/x/*/scripts/deploy.sh | tail -1); cd {folder} && bash "$S"',
+            'bash "$(find /home/me/x -name deploy.sh | head -1)"', f"for s in {tool}; do bash $s; done", f"bash < {tool}", f"cat {tool} | bash", f"echo {tool} | xargs bash",
+            f"setsid bash {tool}", f"gtimeout 600 bash {tool}", f"bash +x {tool}", "bash.exe scripts/deploy.sh", '"C:/Program Files/Git/bin/bash.exe" C:/x/deploy.sh',
+            "sudo systemctl restart api.service", "sudo service api restart", f"ssh me@prod.example.com 'bash -s' < {tool}",
+            "ssh me@prod.example.com 'bash -s' <<'E'\nsudo systemctl restart api\nE",
             "cd tools/daily && python3 send.py", "python3 -u /work/api/tools/daily/send.py", "eas build --platform ios"]
         self.check("ask", commands, **kw)
         self.check("ask", commands[:5], origin={folder: "git@github.com:acme/api.git"}.get, **kw)
         self.check("deny", commands, worker=True, **kw)
-        self.check("allow", [f"cd {folder} && bash {tool} --dry-run", f"cat {tool}", f"bash -n {tool}", f"grep -n ssh {tool}", "git add scripts/deploy.sh", "systemctl status api",
+        self.check("allow", [f"cd {folder} && bash {tool} --dry-run", f"cat {tool}", f"bash -n {tool}", f"grep -n ssh {tool}", "git add scripts/deploy.sh", "systemctl status api", f"cat {tool} | bash -n", f"ls {tool}; bash scripts/build.sh", f"cat {tool} | grep ssh", f"ls {tool} | xargs wc -l",
                              "git commit -m 'scripts/deploy.sh'", "python3 tools/daily/read.py", "bash scripts/build.sh", f"cd {folder} && ./gradlew bootJar"], **kw)
+
+        for c in (r"bash C:\x\deploy.sh", r".\scripts\deploy.sh", r'& "C:\Program Files\Git\bin\bash.exe" C:\x\deploy.sh', r"& 'C:\x\deploy.sh'", "bash.exe C:/x/deploy.sh"):
+            with self.subTest(c):
+                self.assertEqual(guard.decide("PowerShell", {"command": c}, guard.Context(cwd="/none", home=HOME, **kw))[0], "ask")
 
     def test_origin_tells_the_project(self):
         for url in ("https://github.com/Acme/Shop.git", "git@github.com:acme/shop.git", "ssh://git@github.com/acme/shop", "https://github.com/acme/shop/"):
@@ -460,6 +469,10 @@ class OtherRepoTest(unittest.TestCase):
 
     def test_unknown_folder_uses_every_rule(self):
         self.check("ask", ["cd /none && gh workflow run ci.yml", 'cd "$X" && gh workflow run ci.yml', 'cd "$X" && cd sub && gh workflow run ci.yml'])
+        self.check("ask", ["cd /none && gh api graphql -X POST -f query='mutation { x }'", 'cd /none && gh api graphql -f query="$Q" -X POST', "pushd /work/shop && gh workflow run ci.yml", "gh.exe workflow run ci.yml -R acme/shop"])
+        self.check("deny", ["gh.exe pr merge 3"])
+        self.check("allow", ['cd "$(git rev-parse --show-toplevel)" && gh workflow run ci.yml', "R=$(git rev-parse --show-toplevel); cd $R && gh workflow run ci.yml",
+                             "cd /none && gh api -X GET search/issues -f q=a", "cd /none && gh api graphql -X POST -f query='query($o: String!) { x }'"])
         self.check("allow", ["cd /none && gh pr list", 'cd "$X" && gh workflow run ci.yml -R acme/site', '(cd "$X" && ls); gh workflow run ci.yml',
                              'cd "$X"; cd /manager && gh workflow run ci.yml', "gh api graphql -f query='query { viewer { login } }'"])
 

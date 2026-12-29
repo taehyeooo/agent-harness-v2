@@ -10,7 +10,7 @@ CURRENT = "\ue002"  # 현재 브랜치 이름
 ASKS_BRANCH = (["git", "branch", "--show-current"], ["git", "rev-parse", "--abbrev-ref", "HEAD"], ["git", "symbolic-ref", "--short", "HEAD"])
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "time", "!", "{", "}", "(", ")", "coproc"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-WRAPPERS = {"sudo": "ugCDhpRrTt", "command": "", "exec": "a", "nohup": "", "nice": "n", "env": "uSC", "timeout": "ks", "stdbuf": "ioe",
+WRAPPERS = {"sudo": "ugCDhpRrTt", "command": "", "exec": "a", "nohup": "", "setsid": "", "arch": "", "gtimeout": "ks", "nice": "n", "env": "uSC", "timeout": "ks", "stdbuf": "ioe",
             "xargs": "InPLsEd", "caffeinate": "tw", "builtin": ""}
 ASSIGN = re.compile(r"[A-Za-z_]\w*\+?=")
 DEPTH = 6
@@ -252,6 +252,8 @@ def from_powershell(text):
 
     def swap(m):
         t = m[0]
+        if t == "\\":
+            return "\\\\"
         if m["here"]:
             body = t[2:-2].strip("\r\n")
             return "'" + body.replace("'", "'\\''") + "'" if t[1] == "'" else '"' + escapes(body.replace('"', '`"')) + '"'
@@ -265,7 +267,7 @@ def from_powershell(text):
 
     return re.sub(r"""(?P<here>@'\r?\n.*?\n'@|@"\r?\n.*?\n"@)|'[^']*'|"(?:`.|[^"`])*"|(?<!\S)\#[^\n]*|(?P<hash>@\{(?:'[^']*'|"[^"]*"|[^{}'"]|@?\{[^{}]*\})*\})|\$\{\w+\}"""
                   r"""|(?P<set>(?:^|(?<=[\n;{(]))[ \t]*(?:\[[\w.\[\]]+\][ \t]*)?\$(?:\w+:)?(?P<var>\w+)[ \t]*\+?=(?!=)[ \t]*)"""
-                  r"""|(?P<block>\b(?:try|finally|else|do)\s*\{|\bcatch\b[^{\n]{0,200}\{|\breturn\b|[{}])|`(?:\r?\n|.)""", swap, text, flags=re.S | re.I)
+                  r"""|(?P<block>\b(?:try|finally|else|do)\s*\{|\bcatch\b[^{\n]{0,200}\{|\breturn\b|[{}])|`(?:\r?\n|.)|\\""", swap, text, flags=re.S | re.I)
 
 
 def unwrap(cmd):
@@ -288,7 +290,7 @@ def unwrap(cmd):
                     break
                 if not o.startswith("--") and o[-1] in WRAPPERS[name] and rest:
                     rest.pop(0)
-            if name == "timeout" and rest:
+            if name in ("timeout", "gtimeout") and rest:
                 rest.pop(0)
             if name in ("env", "command") and not [w for w in rest if not ASSIGN.match(w)]:
                 break  # 값만 정하거나 환경 변수를 보여 주는 명령이다
