@@ -1,5 +1,6 @@
 """매니저의 병합. 실제 GitHub은 부르지 않는다."""
 import contextlib
+import json
 import os
 import sys
 import time
@@ -100,14 +101,16 @@ class MergeTest(VerifyCase):
             if t["verdict"]:
                 t["verdict"].update(verdict or {})
 
-    def merge(self, after="MERGED", ticket="allow", **info):
+    def merge(self, after="MERGED", ticket="allow", ci=None, ready=None, **info):
         """(부른 gh 명령들). 거절하면 Refused가 난다."""
         ticket = ticket and give(ticket)
         t = self.task()
         now = {"number": 12, "state": "OPEN", "headRefName": t["branch"], "baseRefName": "main", "headRefOid": HEAD, "mergedAt": None,
                "labels": [], "isDraft": True, **info}
         self.calls = []
-        with mock.patch.object(github, "pull_request", side_effect=[now, {**now, "state": after}]), \
+        looks = [now, {**now, **(ready or {})}] if now["isDraft"] else [now]
+        with mock.patch.object(github, "pull_request", side_effect=[*looks, {**now, "state": after}]), mock.patch.object(merge.time, "sleep"), \
+                mock.patch.object(github, "ci", side_effect=list(ci) if ci else None, return_value=[("test", "SUCCESS")]), \
                 mock.patch.object(github, "gh", side_effect=lambda *a: self.calls.append(a)):
             merge.merge(self.store, "sample", "T1", ticket)
         return self.calls
@@ -134,7 +137,8 @@ class MergeTest(VerifyCase):
         self.allow()
         value = give()
         now = {"number": 12, "state": "OPEN", "headRefName": self.task()["branch"], "baseRefName": "main", "headRefOid": HEAD, "labels": []}
-        with mock.patch.object(github, "pull_request", side_effect=[now, {**now, "state": "MERGED"}]), mock.patch.object(github, "gh"):
+        with mock.patch.object(github, "pull_request", side_effect=[now, {**now, "state": "MERGED"}]), mock.patch.object(github, "gh"), \
+                mock.patch.object(github, "ci", return_value=[("test", "SUCCESS")]):
             self.assertIn("harness task done sample T1", self.ok("task", "merge", "sample", "T1", "--ticket", value))
 
     def test_other_commit_is_refused(self):
@@ -224,13 +228,32 @@ class MergeTest(VerifyCase):
         with mock.patch.object(tasks, "get", side_effect=get):
             self.refused("상태가 바뀌었습니다")
 
-    def test_failure_after_ready_is_told(self):
-        def gh(*a):
-            if a[1] == "merge":
-                raise HarnessError("거절")
-        with mock.patch.object(github, "gh", side_effect=gh):
-            with self.assertRaisesRegex(HarnessError, "준비 상태로"):
-                github.merge("o/r", 1, HEAD, True)
+    def test_ci_must_pass(self):
+        self.allow()
+        for result in ("FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR", "", "모름"):
+            with self.subTest(result):
+                self.refused("통과하지 못한 CI 검사가 있습니다: lint", ci=[[("test", "SUCCESS"), ("lint", result)]])
+        for result in ("PENDING", "EXPECTED"):
+            self.refused("아직 끝나지 않았습니다: lint", ci=[[("test", "SUCCESS"), ("lint", result)]])
+        passed = [("test", "SUCCESS"), ("skip", "SKIPPED"), ("note", "NEUTRAL")]
+        self.assertEqual(len(self.merge(ci=[passed, passed])), 2)
+
+    def test_repo_without_ci(self):
+        self.allow()
+        with mock.patch.object(github, "has_workflows", return_value=True):
+            self.refused("돈 CI 검사가 없습니다", ci=[[]])
+        with mock.patch.object(github, "has_workflows", return_value=False):
+            self.assertEqual(len(self.merge(ci=[[], []])), 2)
+
+    def test_checked_again_after_ready(self):
+        """초안을 풀면 CI가 새로 돌고 등급이 바뀔 수 있다."""
+        self.allow()
+        good = [("test", "SUCCESS")]
+        for text, kw in (("아직 끝나지", {"ci": [good, [("test", "PENDING")]]}), ("Actions", {"ready": {"labels": [{"name": "risk:unknown"}]}}),
+                         ("커밋이 바뀌었습니다", {"ready": {"headRefOid": "b" * 40}})):
+            with self.subTest(text), self.assertRaisesRegex(Refused, f"(?s){text}.*준비 상태로"):
+                self.merge(**kw)
+            self.assertEqual([c[1] for c in self.calls], ["ready"])
 
     def test_only_a_terminal_turns_it_on(self):
         code, _, err = self.cli("guard", "allow-merge", "sample", "--no-deploys")
@@ -284,6 +307,47 @@ class MergeTest(VerifyCase):
         with mock.patch.object(github, "gh") as gh, self.assertRaises(HarnessError):
             github.merge("o/r", 1, "abc1234")
         gh.assert_not_called()
+
+
+class CiTest(unittest.TestCase):
+    """GitHub의 답을 읽는 부분."""
+
+    def ci(self, runs=(), checks=(), head=HEAD, total=None):
+        runs = [{"workflow_id": 1, "name": "test", "event": "pull_request", "status": "completed", "conclusion": "success", "created_at": "1", **r} for r in runs]
+        answers = [{"total_count": len(runs) if total is None else total, "workflow_runs": runs}, {"headRefOid": head, "statusCheckRollup": list(checks)}]
+        with mock.patch.object(github, "gh", side_effect=[json.dumps(a) for a in answers]):
+            return github.ci("o/r", 1, HEAD)
+
+    def job(self, conclusion="SUCCESS", at="1", **kw):
+        return {"__typename": "CheckRun", "workflowName": "test", "name": "unit", "status": "COMPLETED", "conclusion": conclusion, "startedAt": at, **kw}
+
+    def test_reads_both_lists(self):
+        self.assertEqual(self.ci(), [])
+        self.assertEqual(self.ci([{}], [self.job()]), [("test", "SUCCESS"), ("test / unit", "SUCCESS")])
+        self.assertEqual(self.ci([{"status": "queued", "conclusion": None}]), [("test", "PENDING")])  # 작업이 아직 만들어지지 않았다
+        self.assertEqual(self.ci([{"conclusion": "action_required"}]), [("test", "ACTION_REQUIRED")])
+        self.assertEqual(self.ci(checks=[self.job("", status="IN_PROGRESS")]), [("test / unit", "PENDING")])
+        self.assertEqual(self.ci(checks=[{"__typename": "StatusContext", "context": "외부", "state": "PENDING"}]), [("외부", "PENDING")])
+
+    def test_replaced_cancel_is_ignored_but_failure_stays(self):
+        self.assertEqual(self.ci(checks=[self.job("CANCELLED"), self.job(at="2")]), [("test / unit", "SUCCESS")])
+        self.assertEqual(self.ci([{"conclusion": "cancelled"}, {"created_at": "2"}]), [("test", "SUCCESS")])
+        self.assertIn(("test / unit", "CANCELLED"), self.ci(checks=[self.job(), self.job("CANCELLED", at="2")]))
+        self.assertIn(("test / unit", "CANCELLED"), self.ci(checks=[self.job("CANCELLED"), self.job(at="2", name="lint")]))
+        self.assertIn(("test / unit", "FAILURE"), self.ci(checks=[self.job("FAILURE"), self.job(at="2")]))
+        self.assertIn(("test", "CANCELLED"), self.ci([{"conclusion": "cancelled", "event": "push"}, {"created_at": "2"}]))
+
+    def test_unsure_answers_are_refused(self):
+        with self.assertRaisesRegex(HarnessError, "커밋이 바뀌었습니다"):
+            self.ci(head="b" * 40)
+        with self.assertRaisesRegex(HarnessError, "너무 많아"):
+            self.ci([{}], total=101)
+
+    def test_workflows(self):
+        for path, state, expected in ((".github/workflows/ci.yml", "active", True), (".github/workflows/ci.yml", "disabled_manually", False),
+                                      ("dynamic/pages/pages-build-deployment", "active", False)):
+            with mock.patch.object(github, "gh", return_value=json.dumps({"workflows": [{"path": path, "state": state}]})):
+                self.assertEqual(github.has_workflows("o/r"), expected)
 
 
 class MergeGuardTest(unittest.TestCase):
