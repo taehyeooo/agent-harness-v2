@@ -58,14 +58,14 @@ def refusal(task):
 
 def ci_refusal(repo, number, head):
     """CI 때문에 병합할 수 없는 까닭. 없으면 빈 글이다."""
-    found = github.ci(repo, number, head)
+    found, ran = github.ci(repo, number, head)
     names = lambda rows: ", ".join(dict.fromkeys(name for name, _ in rows))
     if failed := [r for r in found if r[1] not in CI_PASSED + CI_WAITING]:
         return f"통과하지 못한 CI 검사가 있습니다: {names(failed)}"
     if waiting := [r for r in found if r[1] in CI_WAITING]:
         return f"CI 검사가 아직 끝나지 않았습니다: {names(waiting)}. 끝난 뒤 같은 명령을 다시 부르세요."
-    if not found and github.has_workflows(repo):
-        return "이 커밋에서 돈 CI 검사가 없습니다. 레포에 워크플로가 있으니 아직 시작하지 않았거나 이 PR에서는 돌지 않는 것입니다. 돌지 않는 PR이면 사용자가 병합합니다."
+    if not ran and github.has_workflows(repo):
+        return "레포에 켜진 워크플로가 있는데 이 커밋에서 성공한 Actions 실행이 없습니다. 아직 시작하지 않았으면 끝난 뒤 다시 부르세요. 초안을 풀어야 도는 CI면 초안을 푼 뒤 다시 부르세요. 이 PR에서 돌지 않는 CI면 사용자가 병합합니다."
     return ""
 
 

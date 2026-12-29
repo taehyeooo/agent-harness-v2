@@ -1,5 +1,6 @@
 """GitHub 조회. gh 명령을 부르는 코드는 이 파일에 둔다."""
 import json
+import re
 import shutil
 import subprocess
 
@@ -45,30 +46,33 @@ def merge(repo, number, head):
 
 
 def current(rows):
-    """(묶음, 이름, 결과, 시각)에서 새로 돌아 밀려난 취소만 뺀다. 실패는 뒤에 같은 이름이 통과해도 남긴다."""
+    """(묶음, 이름, 결과, 순서)에서 같은 검사가 새로 돌아 밀려난 것을 뺀다. 새 실행이 건너뛰기만 했으면 옛 결과를 남긴다."""
     return [(name, result) for key, name, result, at in rows
-            if result != "CANCELLED" or not any(k == key and a > at for k, _, _, a in rows)]
+            if not any(k == key and a > at and r not in ("SKIPPED", "NEUTRAL") for k, _, r, a in rows)]
 
 
 def ci(repo, number, head):
-    """head에서 돈 CI 검사의 (이름, 결과). 끝나지 않은 것은 결과가 PENDING이다. 검사가 없으면 빈 목록이다."""
+    """head에서 돈 CI 검사의 (이름, 결과) 목록과, 그중 성공한 Actions 실행이 있는지. 끝나지 않은 것은 결과가 PENDING이다."""
     # 검사 목록에는 아직 작업을 만들지 않은 Actions 실행이 없다. 실행 목록을 함께 본다
     found = read_json(gh("api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"))
     if found["total_count"] > len(found["workflow_runs"]):
         raise HarnessError("CI 실행이 너무 많아 모두 확인할 수 없습니다.")
-    rows = [(("run", r["workflow_id"], r["event"]), r["name"], (r["conclusion"] or "").upper() if r["status"] == "completed" else "PENDING", r["created_at"])
-            for r in found["workflow_runs"]]
+    # 시각은 초 단위라 같을 수 있다. 번호로 앞뒤를 가른다
+    rows = [(("run", r["workflow_id"], r["event"]), r["name"], (r["conclusion"] or "").upper() if r["status"] == "completed" else "PENDING",
+             (r["created_at"], r["id"])) for r in found["workflow_runs"]]
+    ran = any(r["conclusion"] == "success" and not r["path"].startswith("dynamic/") for r in found["workflow_runs"])
     info = read_json(gh("pr", "view", str(number), "-R", repo, "--json", "headRefOid,statusCheckRollup"))
     if info["headRefOid"] != head:
         raise HarnessError("CI를 확인하는 사이에 PR의 커밋이 바뀌었습니다.")
-    for c in info["statusCheckRollup"] or []:
+    for i, c in enumerate(info["statusCheckRollup"] or []):
         if "context" in c:  # 예전 방식의 커밋 상태
-            rows.append((("status", c["context"]), c["context"], (c["state"] or "").upper(), c.get("startedAt") or ""))
-        else:
-            group = c.get("workflowName") or ""
-            rows.append((("check", group, c["name"]), f"{group} / {c['name']}" if group else c["name"],
-                         (c["conclusion"] or "").upper() if c["status"] == "COMPLETED" else "PENDING", c.get("startedAt") or ""))
-    return current(rows)
+            rows.append((("status", i), c["context"], (c["state"] or "").upper(), ()))
+            continue
+        group, job = c.get("workflowName"), re.search(r"/job/(\d+)", c.get("detailsUrl") or "")
+        # 다른 앱이 올린 검사는 이름이 같아도 같은 검사인지 알 수 없어 모두 본다
+        rows.append((("check", group, c["name"]) if group else ("check", i), f"{group} / {c['name']}" if group else c["name"],
+                     (c["conclusion"] or "").upper() if c["status"] == "COMPLETED" else "PENDING", (c.get("startedAt") or "", int(job[1]) if job else 0)))
+    return current(rows), ran
 
 
 def has_workflows(repo):
