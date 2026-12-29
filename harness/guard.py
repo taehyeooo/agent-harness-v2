@@ -140,6 +140,7 @@ class Context:
     closed: list = field(default_factory=list)  # 직접 쓰면 안 되는 폴더
     branch: object = lambda path: None          # 폴더의 현재 브랜치
     root: object = lambda path: None            # 폴더가 든 레포의 최상위
+    origin: object = lambda path: None          # 폴더가 든 레포의 origin 주소
     is_branch: object = lambda path, name: "/" in name
     deploy: list = field(default_factory=list)
     paid: list = field(default_factory=list)
@@ -357,20 +358,40 @@ def through_runner(words):
     return [PACKAGES.get(tool, tool), *rest[1:]]
 
 
+SCRIPT = re.compile(r"\.(sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|ps1|bat|cmd)$", re.I)
+
+
+def script_first(words):
+    """bash -x scripts/deploy.sh처럼 스크립트를 부르는 앞부분을 벗긴다. 문법만 보는 bash -n과 코드를 바로 받는 -c는 그대로 둔다."""
+    name = re.split(r"[/\\]", words[0])[-1]
+    shell = name in SHELLS | {"source", "."}
+    if not shell and not re.fullmatch(r"(python[\d.]*|py|node|ruby|perl)(\.exe)?", name):
+        return words
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        if re.fullmatch(r"-[a-zA-Z]*[cns][a-zA-Z]*|-" if shell else r"-[a-zA-Z]*[cemp][a-zA-Z]*|-", words[i]):
+            return words
+        i += 2 if re.fullmatch(r"-[a-zA-Z]*[oO]" if shell else r"-[WXr]", words[i]) else 1
+    return words[i:] or words
+
+
 def matches(words, want):
     """words가 want로 시작하는 명령인지. 앞에 낀 옵션은 건너뛰고, 스크립트는 파일 이름으로 견준다."""
     if not words or not want:
         return False
-    if words[0] in SHELLS and len(words) > 1 and not words[1].startswith("-"):
-        words = words[1:]
-    if want[0] in SHELLS and len(want) > 1:
-        want = want[1:]
-    if "/" in want[0]:
-        words, want = [words[0].rsplit("/", 1)[-1], *words[1:]], [want[0].rsplit("/", 1)[-1], *want[1:]]
+    words, want = script_first(words), script_first(want)
+    if "/" in want[0] or SCRIPT.search(want[0]):
+        words, want = [re.split(r"[/\\]", w[0])[-1:] + w[1:] for w in (words, want)]
     if words[:len(want)] == want:
         return True
     plain = positional(want)
     return positional(words)[:len(plain)] == plain and all(w in words for w in want if w.startswith("-"))
+
+
+def repo_name(url):
+    """origin 주소의 owner/repo. 견주기 쉽게 소문자로 준다."""
+    parts = re.split(r"[/:\\]", re.sub(r"\.git$", "", url.strip().rstrip("/")))
+    return "/".join(parts[-2:]).casefold() if len(parts) > 1 and all(parts[-2:]) else None
 
 
 def registered(text):
@@ -383,6 +404,7 @@ class Scan:
 
     def __init__(self, ctx):
         self.ctx, self.cwd, self.switched, self.vars = ctx, ctx.cwd, {}, {}
+        self.lost, self.origins = False, {}  # 모르는 폴더로 옮겨 갔는지, 폴더마다 origin의 레포
         self.notes = {}  # Q=$(cat <<EOF ...)로 담은 글
         self.said = ""  # 바로 앞 명령이 파이프로 넘길 수 있는 글
         self.shells, self.fed = [], {}  # 들어온 괄호마다 (번호, 그 밖의 폴더), 치환 안에서 cat에 준 글
@@ -414,12 +436,18 @@ class Scan:
         return any(p == c.casefold() or p.startswith(c.casefold().rstrip("/") + "/") for c in self.ctx.closed)
 
     def at(self, folder):
-        """이 폴더가 든 프로젝트."""
-        folder = folder.casefold()
-        return [p for p in self.ctx.projects if any(folder == d.casefold() or folder.startswith(d.casefold().rstrip("/") + "/") for d in p.folders)]
+        """이 폴더가 든 프로젝트. 등록한 폴더가 아니면 origin 주소로 안다."""
+        low = folder.casefold()
+        return ([p for p in self.ctx.projects if any(low == d.casefold() or low.startswith(d.casefold().rstrip("/") + "/") for d in p.folders)]
+                or [p for p in self.ctx.projects if p.repo.casefold() == self.origin(folder)])
+
+    def origin(self, folder):
+        if folder not in self.origins:
+            self.origins[folder] = repo_name(self.ctx.origin(folder) or "")
+        return self.origins[folder]
 
     def aimed(self, name, args, env, request=None):
-        """명령이 향하는 프로젝트. 폴더와, gh에 적은 레포로 안다. 레포를 적었는데 읽을 수 없으면 모든 프로젝트로 본다."""
+        """GitHub를 부르는 명령이 향하는 프로젝트. 폴더와 적은 레포로 안다. 둘 다 모르거나 적은 레포를 읽을 수 없으면 모든 프로젝트로 본다."""
         found, names = self.at(self.cwd), []
         if name == "gh":
             given = next((e.split("=", 1)[1] for e in reversed(env) if e.startswith("GH_REPO=")), None) or self.vars.get("GH_REPO")
@@ -437,6 +465,8 @@ class Scan:
                     names.append(m[1])
         elif request:
             names = ["/".join(p.split("/")[2:4]) for p in map(api_path, filter(None, (web.github(u) for u, _ in request))) if p]
+        if not names and (self.lost or not found and not self.origin(self.cwd)):
+            return self.ctx.projects
         for text in map(self.value, names):
             text = re.sub(r"\.git$", "", text.rstrip("/")).casefold()
             unclear = re.search(rf"[{UNKNOWN}{QUOTED}{LISTED}{CURRENT}${{}}:*]", text.split("://")[-1].replace("github.com:", ""))
@@ -457,8 +487,8 @@ class Scan:
     def rules(self, cmd):
         """이 명령에 걸린 규칙 이름."""
         while self.shells and self.shells[-1][0] not in cmd.subshell:
-            self.cwd = self.shells.pop()[1]
-        self.shells += [(n, self.cwd) for n in cmd.subshell[len(self.shells):]]
+            self.cwd, self.lost = self.shells.pop()[1]
+        self.shells += [(n, (self.cwd, self.lost)) for n in cmd.subshell[len(self.shells):]]
         fed = self.fed.pop(cmd.level + 1, "")
         said, self.said = self.said if cmd.after else "", ""  # echo '...' | curl -d @-
         used = " ".join(cmd.words)
@@ -495,7 +525,8 @@ class Scan:
         name, args = words[0].rsplit("/", 1)[-1], words[1:]
         filled = [w for a in args for w in self.splat(a)]
         request = web.call(name, filled, bool(cmd.after or cmd.stdin or cmd.reads)) or web.script(name, filled, body)
-        aimed = self.aimed(name, args, cmd.env, request)  # cd로 옮기기 전에 본다
+        # 배포 스크립트는 명령에 레포가 적혀 있지 않고, 배포할 커밋만 담은 폴더처럼 등록하지 않은 곳에서도 돈다. 그래서 어디서든 모든 프로젝트의 것과 견준다
+        aimed = self.aimed(name, args, cmd.env, request) if name == "gh" or request else self.ctx.projects
         handed = self.found.get(cmd.level + 1, []) if self.takes_names(name, args) else []  # cat $(ls .env*)
         given = args + handed + (self.found.get(cmd.level, []) if cmd.piped else [])
         if self.secret(name, given):
@@ -531,6 +562,8 @@ class Scan:
         elif name == "harness.exe":
             yield from self.harness(args)
         elif name == "cd" and args:
+            to = self.value(re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", lambda m: self.ctx.home, args[-1]))
+            self.lost = to == "-" or UNKNOWN in to or self.lost and not re.match(r"[/\\]|[A-Za-z]:", to)
             self.cwd = self.path(args[-1])
         elif name == "find":
             yield from self.find(args, cmd.level)
@@ -546,7 +579,7 @@ class Scan:
                 self.vars[args[0]] = hidden[0]
         elif name in ("ssh", "docker", "kubectl"):
             yield from self.remote(name, args, cmd.stdin)
-        yield from self.money(name, [name, *args], words, aimed)
+        yield from self.money(name, [name, *args], words, aimed if name == "gh" else self.ctx.projects)
 
     def find(self, args, level):
         """-exec 뒤의 명령. {} 자리에는 찾는 이름을 넣어 본다. 빼라고 한 이름은 찾는 이름이 아니다."""
@@ -846,8 +879,9 @@ class Scan:
         if only_looks(name, args, {"--dry-run", "--dryrun", "--help"}) or (name == "make" and "-n" in args):
             return
         plain = positional(words)[1:]
+        filled = [v for w in original for v in (self.value(w).split() if w.startswith("$") else [self.value(w)])]  # D=scripts/deploy.sh; bash $D
         for rule, own in (("deploy", [*self.ctx.deploy, *(t for p in aimed for t in p.deploy)]), ("paid", [*self.ctx.paid, *(t for p in aimed for t in p.paid)])):
-            if any(matches(w, want) for text in own for want in registered(text) for w in (original, words)):
+            if any(matches(w, want) for text in own for want in registered(text) for w in (original, words, filled)):
                 yield rule
         if name != "rsync" and only_looks(name, args, {"-h"}):  # rsync의 -h는 크기를 읽기 쉽게 보여 준다. 등록한 스크립트에서는 호스트를 받는 옵션일 수 있어 위에서 먼저 본다
             return

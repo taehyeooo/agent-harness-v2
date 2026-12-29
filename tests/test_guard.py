@@ -384,7 +384,7 @@ class OtherRepoTest(unittest.TestCase):
 
     def check(self, verdict, commands, **kw):
         shop = guard.Project("acme/shop", "develop", ["gh workflow run", "gh api -X", "./go.sh"], ["pay up"], ["/work/shop"])
-        kw = {"projects": [shop, guard.Project("acme/site", folders=["/work/site"])], **kw}
+        kw = {"projects": [shop, guard.Project("acme/site", folders=["/work/site"])], "origin": {d: "https://github.com/acme/tools" for d in ("/manager", "/work/shopping")}.get, **kw}
         for c in commands:
             with self.subTest(c):
                 context = guard.Context(cwd="/manager", home=HOME, **kw)
@@ -431,6 +431,38 @@ class OtherRepoTest(unittest.TestCase):
             "gh api -X PATCH repos/acme/site/issues/1 -f state=closed", "gh api -X PATCH repos/acme/site/git/refs/heads/develop -f sha=a",
             "gh workflow run ci.yml -R acme/site; gh pr list -R acme/shop", 'gh pr comment 3 -R acme/site --body "gh workflow run ci.yml -R acme/shop"'])
 
+    def test_registered_deploy_is_asked_in_any_folder(self):
+        """배포할 커밋만 담은 폴더에서, 레포 밖에 있는 배포 스크립트를 부르는 방식이다. 등록은 레포 안 경로로 되어 있다."""
+        tool = "/home/me/.claude/plugins/cache/market/tool/1.0.0/scripts/deploy.sh"
+        api = guard.Project("acme/api", "main", ["sudo systemctl restart api", "sudo systemctl reload caddy", "scripts/deploy.sh", "python3 tools/daily/send.py"], ["eas build"], ["/work/api"])
+        kw = {"projects": [api, guard.Project("acme/site", folders=["/work/site"])]}
+        folder = "/spaces/api/deploy-1a2b3c4"
+        commands = [
+            f"cd {folder} && bash {tool} 2>&1 | tail -25", f"W={folder}; cd $W && time bash {tool}", f'cd "$W" && bash "{tool}" --skip-build',
+            f"git -C /work/api worktree add -q --detach {folder} 1a2b3c4 && cd {folder} && bash {tool}", 'bash "${CLAUDE_PLUGIN_ROOT}/scripts/deploy.sh"',
+            f"cd /tmp && {tool}", "cd /home/me/tool/scripts && ./deploy.sh", f"(cd {folder}; nohup bash {tool} > out.log 2>&1 &)", f"S={tool}; bash $S", f"S={tool}; $S",
+            f"bash -x {tool}", f"bash -euo pipefail {tool}", f"source {tool}", f"env A=1 bash {tool}", f"/bin/bash {tool}", f"bash -c 'cd {folder} && {tool}'",
+            "sudo systemctl restart api", "sudo systemctl reload caddy", "ssh me@prod.example.com 'sudo systemctl restart api'",
+            "ssh -i ~/.ssh/k me@prod.example.com 'sudo mv /opt/api/new.jar /opt/api/app.jar && sudo systemctl restart api'",
+            "cd tools/daily && python3 send.py", "python3 -u /work/api/tools/daily/send.py", "eas build --platform ios"]
+        self.check("ask", commands, **kw)
+        self.check("ask", commands[:5], origin={folder: "git@github.com:acme/api.git"}.get, **kw)
+        self.check("deny", commands, worker=True, **kw)
+        self.check("allow", [f"cd {folder} && bash {tool} --dry-run", f"cat {tool}", f"bash -n {tool}", f"grep -n ssh {tool}", "git add scripts/deploy.sh", "systemctl status api",
+                             "git commit -m 'scripts/deploy.sh'", "python3 tools/daily/read.py", "bash scripts/build.sh", f"cd {folder} && ./gradlew bootJar"], **kw)
+
+    def test_origin_tells_the_project(self):
+        for url in ("https://github.com/Acme/Shop.git", "git@github.com:acme/shop.git", "ssh://git@github.com/acme/shop", "https://github.com/acme/shop/"):
+            kw = {"origin": {"/copy": url, "/manager": "https://github.com/acme/tools"}.get}
+            self.check("ask", ["cd /copy && gh workflow run ci.yml", "cd /copy && gh api -X PATCH repos/{owner}/{repo}/issues/1"], **kw)
+            self.check("deny", ["cd /copy && git push origin develop", "git -C /copy push origin develop"], **kw)
+            self.check("allow", ["cd /copy && gh pr list", "(cd /copy); gh workflow run ci.yml"], **kw)
+
+    def test_unknown_folder_uses_every_rule(self):
+        self.check("ask", ["cd /none && gh workflow run ci.yml", 'cd "$X" && gh workflow run ci.yml', 'cd "$X" && cd sub && gh workflow run ci.yml'])
+        self.check("allow", ["cd /none && gh pr list", 'cd "$X" && gh workflow run ci.yml -R acme/site', '(cd "$X" && ls); gh workflow run ci.yml',
+                             'cd "$X"; cd /manager && gh workflow run ci.yml', "gh api graphql -f query='query { viewer { login } }'"])
+
     def test_unreadable_repo_uses_every_rule(self):
         self.check("ask", ['gh workflow run ci.yml -R "$X"', 'gh workflow run ci.yml -R "$(cat repo.txt)"', "for r in acme/site acme/shop; do gh workflow run ci.yml -R $r; done",
                            "gh api -X PATCH repos/{owner,x}/shop/issues/1", "gh api -X PATCH repositories/99/issues/1"])
@@ -441,13 +473,13 @@ class OtherRepoTest(unittest.TestCase):
         self.check("deny", commands, closed=["/state"])
 
     def test_rules_of_the_folder_moved_into(self):
-        self.check("ask", ["cd /work/shop && ./go.sh", "cd /work/shop/api && gh workflow run ci.yml", "cd /work/shop && pay up", "(cd /work/shop && ./go.sh)", "(cd /work/shop; case x in a) ./go.sh;; esac)", "(cd /work/shop; case x in a) ls;; (b) ls;; esac; ./go.sh)",
-                           "(cd /work/shop; case x in a) (cd /manager; ls);; esac; ./go.sh)", "(cd /work/shop && bash -c './go.sh')", "cd /work/shop && (npm test) && ./go.sh",
-                           "cd /work/shop && x=$(cd /manager && pwd); ./go.sh", "cd /work/shop && eval './go.sh'", "cd /work/shop && find . -name a -exec true {} \\; && ./go.sh",
+        self.check("ask", ["cd /work/shop && gh workflow run ci.yml", "cd /work/shop/api && gh workflow run ci.yml", "./go.sh", "cd /work/site && ./go.sh", "cd /work/shop && pay up", "(cd /work/shop && gh workflow run ci.yml)", "(cd /work/shop; case x in a) gh workflow run ci.yml;; esac)", "(cd /work/shop; case x in a) ls;; (b) ls;; esac; gh workflow run ci.yml)",
+                           "(cd /work/shop; case x in a) (cd /manager; ls);; esac; gh workflow run ci.yml)", "(cd /work/shop && bash -c 'gh workflow run ci.yml')", "cd /work/shop && (npm test) && gh workflow run ci.yml",
+                           "cd /work/shop && x=$(cd /manager && pwd); gh workflow run ci.yml", "cd /work/shop && eval 'gh workflow run ci.yml'", "cd /work/shop && find . -name a -exec true {} \\; && gh workflow run ci.yml",
                            "cd /work/shop && gh api -X PATCH repos/{owner}/{repo}/issues/1"])
         self.check("deny", ["cd /work/shop && git push origin develop", "git -C /work/shop push origin develop"])
-        self.check("allow", ["./go.sh", "cd /work/site && ./go.sh", "cd /work/shopping && ./go.sh", "(cd /work/shop && npm test); ./go.sh", "(cd /work/shop; case x in a) ls;; esac); ./go.sh", "(cd /work/shop && npm test); (./go.sh)",
-                             "(cd /work/shop && git pull); git push origin develop", 'x="$(cd /work/shop && pwd)"; ./go.sh', "bash -c 'cd /work/shop'; ./go.sh", "git push origin develop", "cd /work/shop && npm test"])
+        self.check("allow", ["gh workflow run ci.yml", "cd /work/site && gh workflow run ci.yml", "cd /work/shopping && gh workflow run ci.yml", "(cd /work/shop && npm test); gh workflow run ci.yml", "(cd /work/shop; case x in a) ls;; esac); gh workflow run ci.yml", "(cd /work/shop && npm test); (gh workflow run ci.yml)",
+                             "(cd /work/shop && git pull); git push origin develop", 'x="$(cd /work/shop && pwd)"; gh workflow run ci.yml', "bash -c 'cd /work/shop'; gh workflow run ci.yml", "git push origin develop", "cd /work/shop && npm test"])
 
 
 class ToolTest(unittest.TestCase):
@@ -534,11 +566,13 @@ class HookTest(TempCase):
         self.assertEqual(self.hook("harness task done sample T1", folder=folder)[1]["permissionDecision"], "deny")
 
     def test_other_folder_uses_the_rules_of_the_repo(self):
-        folder, work = self.tmp / "manager", self.tmp / "work"
+        folder, work, tools = self.tmp / "manager", self.tmp / "work", self.tmp / "tools"
         folder.mkdir(), work.mkdir()
+        git(self.tmp, "init", "-q", "-b", "main", str(tools))
+        git(tools, "remote", "add", "origin", "https://github.com/o/tools.git")
         config.set_worker("sample/T1/run-1", {"path": str(work), "role": "implement", "handle": "x"})
         self.ok("project", "set", "sample", "--base-branch", "develop", "--deploy-command", "gh workflow run", "--deploy-command", "make release")
-        for command, verdict in (("gh workflow run ci.yml -R o/sample", "ask"), ("gh workflow run ci.yml", "allow"), (f"cd '{self.repo.as_posix()}' && make release", "ask"),
+        for command, verdict in (("gh workflow run ci.yml -R o/sample", "ask"), ("gh workflow run ci.yml", "ask"), (f"cd '{tools.as_posix()}' && gh workflow run ci.yml", "allow"), ("make release", "ask"), (f"cd '{self.repo.as_posix()}' && make release", "ask"),
                                  (f"cd '{work.as_posix()}' && make release", "ask"), (f"git -C '{self.repo.as_posix()}' push origin develop", "deny"),
                                  ("gh api -X POST repos/o/none/actions/runs/1/pending_deployments", "ask")):
             with self.subTest(command):
@@ -559,6 +593,19 @@ class HookTest(TempCase):
         with config.edit() as c:
             c.update(guard_projects=["other"], guard_command=sys.executable)
         self.assertEqual(doctor.check_guard()[0], "warn")
+
+    def test_unregistered_copy_is_known_by_origin(self):
+        copy, plain = self.tmp / "copy", self.tmp / "plain"
+        plain.mkdir()
+        git(self.tmp, "init", "-q", "-b", "main", str(copy))
+        with config.edit() as c:
+            c["guard_projects"] = []
+        for command, folder, verdict in (("make release", copy, "ask"), ("make release", plain, "ask"), ("make test", copy, "allow")):
+            self.assertEqual(self.hook(command, folder=folder)[1]["permissionDecision"], verdict)
+        self.assertEqual(guard_hook.origin(copy), None)
+        git(copy, "remote", "add", "origin", "https://github.com/o/sample.git")
+        self.assertEqual(guard.repo_name(guard_hook.origin(copy)), "o/sample")
+        self.assertEqual(guard_hook.origin(self.tmp / "none"), None)
 
     def test_broken_input_blocks(self):
         for raw in ("", "{", "[]", "{}", '{"tool_name": "Bash", "tool_input": "x"}', '{"tool_name": "Bash", "tool_input": {"command": 3}}'):
