@@ -196,11 +196,23 @@ class MergeTest(VerifyCase):
 
     def test_long_lived_branches_stay(self):
         with mock.patch.object(github, "delete_branch", return_value="") as delete:
-            for name in ("main", "Develop", "release/1.2"):
-                self.assertIn("계속 쓰는", merge.clean("o/r", name, HEAD))
+            for name in ("main", "Develop", "release/1.2", "stage", "qa"):
+                self.assertIn("계속 쓰는", merge.clean(self.store, "o/r", name, HEAD))
             delete.assert_not_called()
-            merge.clean("o/r", "fix/release-note", HEAD)
+            merge.clean(self.store, "o/r", "fix/release-note", HEAD)
             delete.assert_called_once()
+            real = projects.get(self.store, "sample")
+            with mock.patch.object(projects, "all_projects", return_value=[{**real, "base_branch": "v2"}]):
+                self.assertIn("계속 쓰는", merge.clean(self.store, "Owner/Sample", "v2", HEAD))
+                self.assertIn("지웠습니다", merge.clean(self.store, "owner/other", "v2", HEAD))
+
+    def test_unknown_result_is_told(self):
+        self.allow()
+        value, t = give(), self.task()
+        now = {"number": 12, "state": "OPEN", "headRefName": t["branch"], "baseRefName": "main", "headRefOid": HEAD, "labels": []}
+        with mock.patch.object(github, "pull_request", side_effect=[now, HarnessError("답하지 않습니다")]), mock.patch.object(github, "gh"), \
+                mock.patch.object(github, "ci", return_value=([], True)), self.assertRaisesRegex(HarnessError, "(?s)이미 병합됐을 수.*지우지 않았습니다"):
+            merge.merge(self.store, "sample", "T1", value)
 
     def test_needs_a_fresh_ticket_every_time(self):
         self.allow()
@@ -351,10 +363,12 @@ class SettleTest(unittest.TestCase):
 
 
 class DeleteBranchTest(unittest.TestCase):
-    def delete(self, tip=HEAD, stacked=(), other=()):
+    def delete(self, tip=HEAD, stacked=(), other=(), default="main", fails=False, left=True):
         prs = lambda numbers: {"nodes": [{"number": n} for n in numbers]}
-        answer = {"id": "R1", "ref": tip and {"target": {"oid": tip}}, "stacked": prs(stacked), "other": prs(other)}
-        with mock.patch.object(github, "gh", side_effect=[json.dumps({"data": {"repository": answer}}), "{}"]) as gh:
+        look = lambda tip: json.dumps({"data": {"repository": {"id": "R1", "defaultBranchRef": {"name": default}, "ref": tip and {"target": {"oid": tip}},
+                                                              "stacked": prs(stacked), "other": prs(other)}}})
+        answers = [look(tip), HarnessError("거절"), look(tip if left else None)] if fails else [look(tip), "{}"]
+        with mock.patch.object(github, "gh", side_effect=answers) as gh:
             why = github.delete_branch("o/r", "fix/#1", HEAD)
         self.sent = [c.args for c in gh.call_args_list[1:]]
         return why
@@ -364,12 +378,17 @@ class DeleteBranchTest(unittest.TestCase):
         [sent] = self.sent
         for word in ("repo=R1", "ref=refs/heads/fix/#1", f"head={HEAD}"):
             self.assertIn(word, sent)
-        self.assertIn("beforeOid: $head", " ".join(sent))
+        self.assertIn(f'beforeOid: $head, afterOid: "{"0" * 40}"', " ".join(sent))
 
     def test_leaves_the_branch(self):
-        for text, kw in (("올라온 커밋", {"tip": "b" * 40}), ("#13", {"stacked": [13]}), ("#14", {"other": [14]}), ("^$", {"tip": None})):
+        for text, kw in (("올라온 커밋", {"tip": "b" * 40}), ("#13", {"stacked": [13]}), ("#14", {"other": [14]}), ("기본 브랜치", {"default": "fix/#1"}), ("^$", {"tip": None})):
             self.assertRegex(self.delete(**kw), text)
             self.assertEqual(self.sent, [])
+
+    def test_failure_is_fine_only_when_already_gone(self):
+        self.assertEqual(self.delete(fails=True, left=False), "")
+        with self.assertRaisesRegex(HarnessError, "거절"):
+            self.delete(fails=True)
 
 
 class CiTest(unittest.TestCase):

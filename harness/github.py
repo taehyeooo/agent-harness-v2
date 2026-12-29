@@ -46,7 +46,7 @@ def merge(repo, number, head):
 
 
 BRANCH = """query($owner: String!, $name: String!, $branch: String!, $ref: String!) { repository(owner: $owner, name: $name) {
-  id ref(qualifiedName: $ref) { target { oid } }
+  id defaultBranchRef { name } ref(qualifiedName: $ref) { target { oid } }
   stacked: pullRequests(states: OPEN, baseRefName: $branch, first: 1) { nodes { number } }
   other: pullRequests(states: OPEN, headRefName: $branch, first: 1) { nodes { number } } } }"""
 DELETE = """mutation($repo: ID!, $ref: GitRefname!, $head: GitObjectID!) {
@@ -56,15 +56,22 @@ DELETE = """mutation($repo: ID!, $ref: GitRefname!, $head: GitObjectID!) {
 def delete_branch(repo, branch, head):
     """브랜치의 끝이 head일 때만 지운다. 지우지 않고 둔 까닭을 돌려준다. 지웠거나 이미 없으면 빈 글이다."""
     (owner, name), ref = repo.split("/"), f"refs/heads/{branch}"
-    found = read_json(gh("api", "graphql", "-f", f"query={BRANCH}", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"branch={branch}",
-                         "-f", f"ref={ref}"))["data"]["repository"]
+    look = lambda: read_json(gh("api", "graphql", "-f", f"query={BRANCH}", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"branch={branch}",
+                                "-f", f"ref={ref}"))["data"]["repository"]
+    found = look()
     if not found["ref"]:
         return ""
+    if (found["defaultBranchRef"] or {}).get("name") == branch:
+        return "레포의 기본 브랜치입니다."
     if using := found["stacked"]["nodes"] + found["other"]["nodes"]:  # 지우면 그 PR이 닫힐 수 있다
         return f"열린 PR #{using[0]['number']}이 이 브랜치를 쓰고 있습니다."
     if found["ref"]["target"]["oid"] != head:
         return "병합한 뒤에 올라온 커밋이 있습니다."
-    gh("api", "graphql", "-f", f"query={DELETE}", "-f", f"repo={found['id']}", "-f", f"ref={ref}", "-f", f"head={head}")
+    try:
+        gh("api", "graphql", "-f", f"query={DELETE}", "-f", f"repo={found['id']}", "-f", f"ref={ref}", "-f", f"head={head}")
+    except HarnessError:
+        if look()["ref"]:  # GitHub의 자동 삭제가 먼저 지웠으면 실패가 아니다
+            raise
     return ""
 
 

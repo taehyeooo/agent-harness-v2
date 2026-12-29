@@ -10,7 +10,7 @@ from harness.store import HarnessError, Refused
 ALLOWED = ("green", "orange")
 CI_PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")  # GitHub 필수 검사와 같은 기준이다
 CI_WAITING = ("PENDING", "EXPECTED")
-KEEP = {"main", "master", "develop", "dev", "staging", "production", "release"}  # 병합한 뒤에도 계속 쓰는 브랜치 이름
+KEEP = {"main", "master", "develop", "dev", "stage", "staging", "prod", "production", "qa", "next", "release", "releases"}  # 병합한 뒤에도 계속 쓰는 브랜치 이름
 SETTLE = 15  # 초안을 푼 뒤 새로 도는 CI가 GitHub에 나타날 때까지 기다리는 초
 AUTO, ASK = "auto", "ask"  # ask는 병합이 곧 운영 배포인 레포다. 실행 전 검사가 병합마다 묻는다
 
@@ -89,10 +89,12 @@ def check(slug, tid, project, task):
     return info
 
 
-def clean(repo, branch, head):
+def clean(store, repo, branch, head):
     """병합한 브랜치를 GitHub에서 지우고 안내를 돌려준다. 병합은 끝났으므로 지우지 못해도 오류를 내지 않는다."""
     try:
-        why = "계속 쓰는 브랜치로 보입니다." if branch.split("/")[0].lower() in KEEP else github.delete_branch(repo, branch, head)
+        bases = {p["base_branch"] for p in projects.all_projects(store) if p["repo"].lower() == repo.lower()}
+        kept = branch in bases or branch.split("/")[0].lower() in KEEP
+        why = "계속 쓰는 브랜치로 보입니다." if kept else github.delete_branch(repo, branch, head)
     except HarnessError as e:
         why = str(e)
     return f"병합한 브랜치를 남겨 두었습니다: {branch}. {why}" if why else f"병합한 브랜치를 GitHub에서 지웠습니다: {branch}"
@@ -132,7 +134,10 @@ def merge(store, slug, tid, ticket=None):
         github.merge(project["repo"], task["pr"], v["head"])
     except HarnessError as e:
         raise type(e)(f"{e}" + (f"\nPR #{task['pr']}은 초안에서 준비 상태로 바뀐 채 열려 있습니다." if draft else "")) from None
-    after = github.pull_request(project["repo"], task["pr"])
+    try:
+        after = github.pull_request(project["repo"], task["pr"])
+    except HarnessError as e:
+        raise HarnessError(f"{e}\n병합을 요청한 뒤 결과를 확인하지 못했습니다. 이미 병합됐을 수 있습니다. GitHub에서 PR #{task['pr']}을 확인하세요. 작업 브랜치는 지우지 않았습니다: {task['branch']}") from None
     if after["state"] != "MERGED":
         raise Refused(f"병합을 요청했지만 아직 병합되지 않았습니다: {after['state']}. GitHub에서 PR #{task['pr']}을 확인하세요.")
-    return v, clean(project["repo"], task["branch"], v["head"])
+    return v, clean(store, project["repo"], task["branch"], v["head"])
