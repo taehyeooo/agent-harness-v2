@@ -183,9 +183,13 @@ def run(stream, codex=False):
             raise ValueError("입력 형식이 다릅니다.")
         ctx, slug = context(data)
         verdict, rule, reason = guard.decide(tool, given, ctx)
+        mine = tool in ("Bash", "PowerShell") and verdict in ("allow", "ask") and not ctx.worker and not codex
+        red = red_merge(given["command"]) if mine else ""
+        if red:
+            verdict, rule, reason = "ask", rule or "merge-red", f"{red}{' 병합하면 운영에 배포됩니다.' if rule == 'deploy' else ''}"
         result = answer(verdict, reason, codex)
-        if tool in ("Bash", "PowerShell") and verdict in ("allow", "ask") and not ctx.worker and not codex:
-            if command := give_ticket(given["command"], verdict):
+        if mine:
+            if command := give_ticket(given["command"], "red" if red else verdict):
                 result["hookSpecificOutput"]["updatedInput"] = {**given, "command": command}
         text = str(given.get("command") or given.get("file_path") or given.get("path") or "")
         if verdict == "allow" and given.get("command") and not MERGE.fullmatch(text):  # 병합은 어느 작업인지 남긴다
@@ -223,6 +227,13 @@ def merge_modes():
     """매니저의 병합을 켠 프로젝트와 {"mode", 켤 때의 레포와 브랜치}. 모양이 틀리면 켜지 않은 것으로 본다."""
     found = config.load().get("merge_projects")
     return {k: v for k, v in found.items() if isinstance(v, dict)} if isinstance(found, dict) else {}
+
+
+def red_merge(command):
+    """🔴 PR의 병합이면 확인 창에 띄울 글."""
+    from harness import merge  # merge가 이 파일을 쓴다. 병합 명령일 때만 읽는다
+    m = MERGE.fullmatch(command)
+    return merge.question(m[2], m[3]) if m and m[2] in merge_modes() else ""
 
 
 def ticket_file(slug, tid):

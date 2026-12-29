@@ -161,14 +161,57 @@ class MergeTest(VerifyCase):
 
     def test_bad_verdicts_are_refused(self):
         self.allow()
-        self.change({"grade": "red"})
-        self.refused("🔴")
         self.change({"grade": "모름"})
         self.refused("모름")
         self.change({"grade": "green", "accepted_skips": ["S1"]})
         self.refused("S1")
         self.change({"accepted_skips": []}, status="verifying")
         self.refused("통과한 작업이 아닙니다")
+
+    def test_red_needs_the_red_window(self):
+        for how in ("--no-deploys", "--deploys"):
+            self.allow(how)
+            self.change({"grade": "red"})
+            for ticket in (None, "allow", "ask"):
+                self.refused("허가하지 않은", ticket=ticket)
+            self.refused("커밋이 바뀌었습니다", ticket="red", headRefOid="b" * 40)
+            self.assertIn("판정 🔴", self.merge(ticket="red")[1][-1])
+            self.change({"grade": "orange"})
+            self.assertEqual(len(self.merge(ticket="red")), 2)
+
+    def asked(self, folder=None, args=(), command="harness task merge sample T1"):
+        folder = folder or self.tmp
+        return test_guard.HookTest.hook(self, command, folder=folder, args=args)[1] or {}
+
+    def test_red_window(self):
+        self.allow()
+        self.assertEqual(self.asked()["permissionDecision"], "allow")
+        self.change({"grade": "red", "actions_grade": "red", "risk": {"score": 80, "grade": "red", "reasons": [[60, "민감한 코드: src/pay.py 외 1개"], [10, "바뀐\n줄 722줄"]]}})
+        out = self.asked()
+        self.assertEqual((out["permissionDecision"], out["permissionDecisionReason"]), (
+            "ask", "[하네스] sample PR #12 병합, 판정 🔴 80점, 커밋 aaaaaaa. 🔴인 이유: 민감한 코드: src/pay.py 외 1개, 바뀐 줄 722줄, 서비스 레포 Actions 등급 🔴"))
+        self.assertEqual(guard_hook.take_ticket("sample", "T1", out["updatedInput"]["command"].split()[-1])[0], "red")
+        self.assertEqual(guard_hook.records()[-1]["rule"], "merge-red")
+        self.assertNotIn("updatedInput", self.asked(command="cd /x && harness task merge sample T1"))
+        self.assertNotIn("updatedInput", self.asked(args=["--codex"]))
+        work = self.tmp / "work"
+        work.mkdir(exist_ok=True)
+        config.set_worker("sample/T1/run-9", {"path": str(work), "role": "implement", "handle": "x"})
+        self.assertEqual(self.asked(folder=work)["permissionDecision"], "deny")
+        self.allow("--deploys")
+        self.assertRegex(self.asked()["permissionDecisionReason"], "PR #12 .*🔴 80점.*운영에 배포됩니다")
+
+    def test_no_window_for_what_cannot_be_merged(self):
+        self.allow()
+        self.change({"grade": "red"})
+        for fields, verdict in (({"status": "verifying"}, {}), ({"status": "passed"}, {"accepted_skips": ["S1"]})):
+            self.change(verdict, **fields)
+            self.assertEqual(self.asked()["permissionDecision"], "allow")
+            self.refused("사용자가 합니다", ticket="red")
+        self.assertEqual(merge.question("sample", "T99"), "")
+        with tasks.edit(self.store, "sample", "T1", "판정 지움") as t:
+            t["verdict"] = None
+        self.assertEqual(merge.question("sample", "T1"), "")
 
     def test_no_verdict_and_failed_review_are_refused(self):
         self.allow()
@@ -182,6 +225,8 @@ class MergeTest(VerifyCase):
         self.refused("task done", state="MERGED")
         self.refused("", baseRefName="other")
         self.refused("Actions", labels=[{"name": "risk:unknown"}])
+        self.change({"grade": "red"})
+        self.assertEqual(len(self.merge(ticket="red", labels=[{"name": "risk:high"}])), 2)
 
     def test_unfinished_merge_is_not_reported_as_done(self):
         self.allow()
@@ -418,6 +463,8 @@ class MergeTest(VerifyCase):
         self.allow()
         self.assertIn("harness task merge sample T1", self.ok("status"))
         self.change({"grade": "red"})
+        self.assertIn("harness task merge sample T1", self.ok("status"))
+        self.change({"accepted_skips": ["S1"]})
         self.assertIn("사용자가 병합한 뒤", self.ok("status"))
 
     def test_short_commit_never_reaches_github(self):
