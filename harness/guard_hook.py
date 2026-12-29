@@ -76,6 +76,13 @@ def git_root(path):
         return None
 
 
+def origin(path):
+    try:
+        return run_git(path, "remote", "get-url", "origin", check=False).stdout.strip() or None
+    except (HarnessError, OSError):
+        return None
+
+
 def is_branch(path, name):
     try:
         return any(not run_git(path, "rev-parse", "-q", "--verify", f"refs/{kind}/{name}", check=False).returncode for kind in ("heads", "remotes/origin"))
@@ -113,7 +120,7 @@ def context(data):
     hooks = [Path(d) / SETTINGS for d in (start, config.load()["local_paths"].get(slug)) if d and slug and enabled(slug)]
     closed = [p for d in filter(None, (config.config_dir(), state, *hooks)) for p in {Path(d).as_posix(), Path(d).resolve().as_posix()}]
     return guard.Context(worker=worker, cwd=Path(cwd).as_posix(), home=Path.home().as_posix(), closed=closed, branch=branch,
-                         root=git_root, is_branch=is_branch,
+                         root=git_root, origin=origin, is_branch=is_branch,
                          protected={"main", "master", project["base_branch"]}, deploy=project["deploy_commands"],
                          paid=project["paid_commands"], projects=all_projects(state)[0],
                          merge_deploys={s for s, how in merge_modes().items() if how.get("mode") != "auto"}), slug
